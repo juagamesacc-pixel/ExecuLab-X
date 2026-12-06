@@ -1,0 +1,97 @@
+package com.example.execlab.python.packages
+
+data class CuratedPythonPackage(
+  val name: String,
+  val targetVersion: String,
+  val category: String,
+  val wheelType: String, // "Chaquopy Native Wheel" or "Pure Python"
+  val pythonCompatibility: String,
+  val abiCompatibility: String,
+  val installedByDefault: Boolean,
+  val notes: String,
+)
+
+object PythonPackageCatalog {
+  val curatedPackages: List<CuratedPythonPackage> = listOf(
+    CuratedPythonPackage(
+      name = "numpy",
+      targetVersion = "Chaquopy cp311 Android wheel",
+      category = "Numerical & Tensors",
+      wheelType = "Chaquopy Native Wheel",
+      pythonCompatibility = "Python 3.11 (cp311)",
+      abiCompatibility = "arm64-v8a, x86_64",
+      installedByDefault = true,
+      notes = "Bundled at build time via Chaquopy pip wheel with native C/BLAS bindings.",
+    ),
+    CuratedPythonPackage(
+      name = "execlab",
+      targetVersion = "1.0.0 (Built-in SDK)",
+      category = "Application Bridge",
+      wheelType = "Bundled Python Package",
+      pythonCompatibility = "Python 3.11+",
+      abiCompatibility = "All 64-bit ABIs",
+      installedByDefault = true,
+      notes = "First-party Python SDK calling ExecuLab X Kotlin application services.",
+    ),
+    CuratedPythonPackage(
+      name = "pillow",
+      targetVersion = "Chaquopy wheel",
+      category = "Imaging & Preprocessing",
+      wheelType = "Chaquopy Native Wheel",
+      pythonCompatibility = "Python 3.11",
+      abiCompatibility = "arm64-v8a, x86_64",
+      installedByDefault = false,
+      notes = "Requires build-time Chaquopy wheel entry if image decoding in Python is added.",
+    ),
+    CuratedPythonPackage(
+      name = "sympy",
+      targetVersion = "1.13.x",
+      category = "Symbolic Math",
+      wheelType = "Pure Python",
+      pythonCompatibility = "Python 3.11+",
+      abiCompatibility = "Pure Python (ABI-independent)",
+      installedByDefault = false,
+      notes = "Pure-Python symbolic computation; compatible via local pure-Python site-packages.",
+    ),
+    CuratedPythonPackage(
+      name = "networkx",
+      targetVersion = "3.x",
+      category = "Graph Analysis",
+      wheelType = "Pure Python",
+      pythonCompatibility = "Python 3.11+",
+      abiCompatibility = "Pure Python (ABI-independent)",
+      installedByDefault = false,
+      notes = "Pure-Python graph algorithms for model topology inspection.",
+    ),
+    CuratedPythonPackage(
+      name = "requests",
+      targetVersion = "2.32.x",
+      category = "HTTP Client",
+      wheelType = "Pure Python",
+      pythonCompatibility = "Python 3.11+",
+      abiCompatibility = "Pure Python (network permission gated)",
+      installedByDefault = false,
+      notes = "Subject to ExecuLab network policy (disabled by default for MCP scripts).",
+    ),
+    CuratedPythonPackage(
+      name = "scipy",
+      targetVersion = "Chaquopy native wheel",
+      category = "Scientific Computing",
+      wheelType = "Chaquopy Native Wheel",
+      pythonCompatibility = "Requires Fortran/native Chaquopy wheel",
+      abiCompatibility = "arm64-v8a",
+      installedByDefault = false,
+      notes = "Heavy native wheel; must be declared in build-time pip if required.",
+    ),
+    CuratedPythonPackage(
+      name = "pandas",
+      targetVersion = "Chaquopy native wheel",
+      category = "Tabular Data",
+      wheelType = "Chaquopy Native Wheel",
+      pythonCompatibility = "Python 3.11",
+      abiCompatibility = "arm64-v8a, x86_64",
+      installedByDefault = false,
+      notes = "Native Cython extensions require Chaquopy build-time wheel rather than runtime pip.",
+    ),
+  )
+}

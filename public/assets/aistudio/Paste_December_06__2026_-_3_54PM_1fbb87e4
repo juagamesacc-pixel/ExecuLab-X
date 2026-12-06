@@ -1,0 +1,1927 @@
+ExecuLab X
+
+Master Engineering Blueprint — Universal Android AI Laboratory, Python Runtime, ExecuTorch and Live MCP Control Plane
+
+Project type: New Android application
+Platform: Android-first
+Primary objective: Build a universal, extensible AI development and experimentation environment that combines ExecuTorch, embedded Python, hardware acceleration, dynamic inference, project/file management and a comprehensive MCP interface.
+
+Core technology stack:
+
+- Kotlin
+- Jetpack Compose
+- Android SDK
+- C++ / JNI
+- Official ExecuTorch runtime
+- Vulkan where compatible
+- XNNPACK
+- Chaquopy
+- NumPy
+- Room database
+- Kotlin Coroutines and Flow
+- WorkManager where appropriate
+- MCP server
+- Structured JSON-RPC interfaces
+
+---
+
+PART I — PRODUCT VISION
+
+1. Core concept
+
+Do not build another conventional machine-learning demo application.
+
+Build a mobile AI laboratory that allows users and external LLMs to work with AI models and computational programs through a common environment.
+
+The application must combine three major systems:
+
+A. Model execution environment
+
+Powered by ExecuTorch and native C++.
+
+Responsibilities:
+
+- Importing and managing models.
+- Model inspection.
+- Tensor creation and manipulation.
+- Model inference.
+- Dynamic inference.
+- Hardware acceleration.
+- Model benchmarking.
+- Execution diagnostics.
+- Model export integration.
+
+B. Python computational environment
+
+Powered by Chaquopy and CPython.
+
+Responsibilities:
+
+- Direct Python program execution.
+- NumPy-based numerical computation.
+- Dataset creation and manipulation.
+- Model preprocessing and postprocessing.
+- Custom algorithms.
+- Training experiments where supported by installed packages.
+- File and directory operations.
+- Programmatic automation.
+- Data analysis.
+- Custom experiment scripts.
+- Integration with model inference.
+
+C. MCP application control plane
+
+Responsibilities:
+
+- Exposing application capabilities to LLMs.
+- Executing Python programs.
+- Managing files and projects.
+- Controlling models and inference.
+- Modifying configurations.
+- Starting and monitoring jobs.
+- Inspecting hardware.
+- Managing datasets.
+- Triggering automation.
+- Reading application state.
+- Receiving execution results.
+
+These three systems must operate through one shared application architecture.
+
+2. Non-negotiable architecture principle: one source of truth
+
+The UI, MCP interface, Python runtime and model runtime must never maintain independent copies of application state.
+
+Use this architecture:
+
+                 External LLM
+                      |
+                     MCP
+                      |
+              MCP Tool Registry
+                      |
+             Application Services
+                      |
+             Shared State Repository
+                      |
+       +--------------+--------------+
+       |              |              |
+   Compose UI     Python Engine   Model Engine
+       |              |              |
+       |           Chaquopy       ExecuTorch
+       |              |              |
+       +--------------+--------------+
+                      |
+                Event System
+                      |
+              Persistent Storage
+
+The UI and MCP must invoke the same application services.
+
+Example:
+
+1. An LLM changes a model's backend configuration through MCP.
+2. The application service validates and persists the change.
+3. The shared state repository emits an update.
+4. Kotlin StateFlow publishes the updated state.
+5. Jetpack Compose observes the update.
+6. The relevant screen refreshes immediately.
+
+The reverse must work too.
+
+If a user imports a model through the UI, MCP must immediately be able to discover that model.
+
+Do not use polling as the primary mechanism for synchronization.
+
+Use reactive state propagation.
+
+---
+
+PART II — APPLICATION ARCHITECTURE
+
+3. Modular project structure
+
+Create a clean, modular architecture.
+
+Suggested structure:
+
+ExecuLabX/
+│
+├── app/
+│   ├── MainActivity.kt
+│   ├── ExecuLabApplication.kt
+│   └── navigation/
+│
+├── core/
+│   ├── common/
+│   ├── database/
+│   ├── events/
+│   ├── permissions/
+│   ├── filesystem/
+│   ├── logging/
+│   └── jobmanager/
+│
+├── model/
+│   ├── registry/
+│   ├── metadata/
+│   ├── tensor/
+│   ├── inference/
+│   ├── sessions/
+│   ├── export/
+│   └── benchmarking/
+│
+├── executorch/
+│   ├── runtime/
+│   ├── native/
+│   ├── backends/
+│   ├── hardware/
+│   └── jni/
+│
+├── python/
+│   ├── runtime/
+│   ├── executor/
+│   ├── packages/
+│   ├── workspace/
+│   └── bridge/
+│
+├── mcp/
+│   ├── server/
+│   ├── registry/
+│   ├── tools/
+│   ├── resources/
+│   ├── prompts/
+│   └── transport/
+│
+├── data/
+│   ├── repositories/
+│   ├── entities/
+│   ├── serializers/
+│   └── migrations/
+│
+├── feature/
+│   ├── workspace/
+│   ├── models/
+│   ├── inference/
+│   ├── python/
+│   ├── datasets/
+│   ├── hardware/
+│   ├── experiments/
+│   ├── automation/
+│   └── developer/
+│
+├── src/main/python/
+│   ├── runtime/
+│   ├── user_workspace/
+│   ├── libraries/
+│   ├── examples/
+│   └── system/
+│
+└── docs/
+
+Use interfaces between modules.
+
+Avoid putting all application logic in Activities, Composables or MCP tool handlers.
+
+---
+
+PART III — SHARED STATE AND LIVE SYNCHRONIZATION
+
+4. Shared application state architecture
+
+This is a critical requirement.
+
+Implement a centralized state system using:
+
+- Room for persistent entities.
+- Repository interfaces for data access.
+- Kotlin StateFlow for observable application state.
+- Shared application services for operations.
+- A typed event system for state changes.
+- Job tracking for long-running operations.
+
+Suggested central components:
+
+AppStateRepository
+ApplicationEventBus
+ApplicationServiceRegistry
+ProjectService
+ModelService
+InferenceService
+PythonService
+FilesystemService
+DatasetService
+HardwareService
+JobService
+McpService
+
+All operations must go through these services.
+
+Never allow MCP tools to modify Room tables directly.
+
+Never allow individual UI components to implement a second version of model execution or Python execution.
+
+4.1 Live event architecture
+
+Every meaningful state change should produce an event.
+
+Example event types:
+
+PROJECT_CREATED
+PROJECT_UPDATED
+FILE_CREATED
+FILE_UPDATED
+FILE_RENAMED
+FILE_DELETED
+
+PYTHON_EXECUTION_STARTED
+PYTHON_OUTPUT_RECEIVED
+PYTHON_EXECUTION_COMPLETED
+PYTHON_EXECUTION_FAILED
+
+MODEL_IMPORTED
+MODEL_VALIDATED
+MODEL_LOADED
+MODEL_UNLOADED
+
+INFERENCE_STARTED
+INFERENCE_PROGRESS
+INFERENCE_COMPLETED
+INFERENCE_FAILED
+
+CONFIGURATION_UPDATED
+DATASET_IMPORTED
+DATASET_UPDATED
+
+HARDWARE_TELEMETRY_UPDATED
+EXPERIMENT_CREATED
+JOB_UPDATED
+
+Each event should contain:
+
+- Event ID.
+- Event type.
+- Timestamp.
+- Project ID.
+- Relevant resource ID.
+- State revision.
+- Source ("ui", "mcp", "python", "system").
+- Structured payload.
+
+Use monotonically increasing revisions for important mutable resources.
+
+Prevent stale updates from overwriting newer changes.
+
+4.2 Live MCP-to-UI synchronization
+
+When MCP modifies anything:
+
+- Persist the change through the shared service.
+- Emit a typed event.
+- Update repository state.
+- Notify relevant ViewModels.
+- Refresh Compose UI automatically.
+
+The UI should visibly identify changes initiated by MCP where useful.
+
+For example:
+
+Model configuration updated
+Source: MCP
+Backend: XNNPACK
+
+MCP should also be able to read the updated state immediately.
+
+Add event history and synchronization diagnostics.
+
+4.3 Concurrency and conflict management
+
+Support concurrent UI and MCP actions.
+
+Implement:
+
+- Optimistic locking or resource revisions.
+- Conflict detection.
+- Atomic file operations.
+- Per-model execution locks where necessary.
+- Per-session state isolation.
+- Cancellation.
+- Transactional configuration updates.
+
+Never allow two simultaneous operations to corrupt a model session or overwrite the same file without conflict handling.
+
+---
+
+PART IV — EXECUTORCH MODEL LABORATORY
+
+5. Official ExecuTorch integration
+
+Use the official ExecuTorch runtime as the primary inference engine.
+
+Investigate the stable native C++ runtime integration and Java/Kotlin AAR options before implementation.
+
+Prefer a stable C++ runtime interface through JNI where API stability is essential.
+
+Use the Android AAR when its functionality and stability are appropriate.
+
+Maintain a verified compatibility matrix for:
+
+- ExecuTorch runtime version.
+- Exporter version.
+- Android ABI.
+- Android API level.
+- Native dependencies.
+- Backend libraries.
+- Delegate compatibility.
+
+Do not mix incompatible runtime and exporter versions.
+
+5.1 Model formats
+
+Clearly distinguish:
+
+- Standard ExecuTorch ".pte".
+- PyTorch source projects.
+- Custom experimental model formats.
+- Model bundles.
+- Tokenizer and metadata files.
+- Other formats with a real conversion route.
+
+Never label a custom binary as a standard ExecuTorch program.
+
+Do not claim an unsupported format can execute directly.
+
+5.2 Model library
+
+Build a central model registry.
+
+Each model should store:
+
+- Unique model ID.
+- Name.
+- Artifact path.
+- Format.
+- File size.
+- Hash.
+- Import date.
+- Runtime version.
+- Export metadata.
+- Available methods.
+- Input schemas.
+- Output schemas.
+- Supported backends.
+- Loading status.
+- Validation status.
+- Model description.
+
+Support:
+
+- Import.
+- Inspect.
+- Validate.
+- Load.
+- Unload.
+- Duplicate metadata.
+- Rename.
+- Delete.
+- Compare.
+- Export.
+- Benchmark.
+
+5.3 Universal method invocation
+
+Do not assume every model has one "forward" method with one tensor input.
+
+Inspect actual callable methods and support all valid methods exposed by the runtime.
+
+Build a structured invocation system.
+
+Support, where the runtime and model signature permit:
+
+- Multiple input tensors.
+- Different input dtypes.
+- Arbitrary tensor ranks.
+- Multiple outputs.
+- Nested structured values.
+- Scalars.
+- Optional inputs.
+- Dynamic shapes.
+- Stateful inputs and outputs.
+
+Do not silently flatten, truncate or pad inputs.
+
+5.4 Tensor laboratory
+
+Build a full tensor editor.
+
+Features:
+
+- Scalar editor.
+- Vector editor.
+- Matrix editor.
+- Multidimensional tensor editor.
+- Shape editor.
+- Dtype selector.
+- Random generation.
+- Zero/one initialization.
+- Range generation.
+- Seeded generation.
+- File import.
+- Tensor export.
+- Copy/paste.
+- Tensor transformations.
+- Output comparison.
+
+Provide readable input construction instead of requiring manual tensor-array entry.
+
+5.5 Dynamic inference
+
+Support model-dependent dynamic input profiles.
+
+Features:
+
+- Variable batch size.
+- Variable sequence length.
+- Variable image resolution.
+- Variable audio duration.
+- Multiple input shapes.
+- Repeated inference.
+- Batch inference.
+- Streaming inference.
+- Stateful inference.
+- Custom method invocation.
+
+Respect the actual dynamic shape constraints declared during export.
+
+If a model is static, display the restriction.
+
+5.6 Output inspector
+
+Display complete output structures.
+
+For every tensor, show:
+
+- Name.
+- Shape.
+- Dtype.
+- Number of elements.
+- Memory size.
+- Min/max.
+- Mean.
+- Standard deviation.
+- Values or a paginated preview.
+- Optional histogram.
+- Optional heatmap.
+- Numerical differences from previous runs.
+
+Show structured outputs as expandable trees.
+
+Never assume the first returned tensor is the only output.
+
+---
+
+PART V — HARDWARE AND NATIVE COMPUTATION
+
+6. Hardware architecture
+
+Provide an accurate hardware capability and execution system.
+
+Detect:
+
+- CPU.
+- CPU cores.
+- Architecture.
+- Instruction sets where detectable.
+- GPU.
+- Vulkan version.
+- GPU features.
+- Compute queues.
+- Available delegates.
+- Memory.
+- Device ABI.
+- Runtime support.
+- Thermal information where available.
+
+6.1 Backend system
+
+Support compatible backends such as:
+
+- XNNPACK CPU.
+- Vulkan GPU.
+- Qualcomm AI Engine when available.
+- MediaTek backend when available.
+- Other officially supported delegates when actually integrated.
+
+Backend availability must be distinct from model compatibility.
+
+Backend selection must not magically transform an incompatible ".pte".
+
+Where necessary, export separate model artifacts.
+
+6.2 Accurate execution reporting
+
+Every inference must record:
+
+- Requested backend.
+- Actual execution backend.
+- Delegate initialization.
+- CPU fallback.
+- Delegated graph partitions where measurable.
+- Execution time.
+- Model loading time.
+- Warm-up time.
+- Steady-state latency.
+- Memory.
+- Errors.
+
+Do not report a GPU as active merely because Vulkan is installed.
+
+6.3 Hardware benchmark center
+
+Build a benchmark interface.
+
+Support:
+
+- Repeated inference.
+- Warm-up runs.
+- Median latency.
+- P90/P95.
+- Throughput.
+- Peak memory.
+- Sustained performance.
+- Thermal measurements.
+- Backend comparison.
+
+Store benchmark results for later comparison.
+
+---
+
+PART VI — CHAQUOPY PYTHON ENVIRONMENT
+
+7. Embedded Python is a first-class subsystem
+
+Integrate Chaquopy as a real embedded CPython environment.
+
+Do not treat Python as an optional toy console.
+
+The Python environment must be able to interact with:
+
+- Application files.
+- Project workspaces.
+- Datasets.
+- NumPy arrays.
+- Model input/output data.
+- Experiment metadata.
+- Application services.
+- Inference execution.
+- MCP-triggered workflows.
+
+Use a Python runtime service with a clear Kotlin bridge.
+
+7.1 Python and NumPy compatibility
+
+Start with a validated dependency matrix.
+
+Recommended initial candidate:
+
+Chaquopy: 17.2.0
+Python: 3.13
+NumPy: 1.26.2
+Android minSdk: 24
+Primary ABI: arm64-v8a
+
+The Chaquopy package repository lists a NumPy 1.26.2 Android API 24+ ARM64 wheel for Python 3.13.
+
+Pin versions rather than using unbounded package specifications.
+
+Verify the actual APK build and device import.
+
+Do not assume a PyPI package has an Android-compatible binary wheel.
+
+For every package, verify:
+
+- Python version.
+- Android ABI.
+- Android API level.
+- Native library dependencies.
+- Package version.
+- Runtime import test.
+
+Add a package compatibility inspector.
+
+Do not silently download arbitrary native wheels.
+
+7.2 Python package management
+
+Create a package manager interface.
+
+Features:
+
+- Installed packages.
+- Package versions.
+- Install compatible package.
+- Remove package.
+- Upgrade package.
+- Package dependency inspection.
+- Requirements file import.
+- Package import test.
+- Package logs.
+- Disk usage.
+
+Maintain a curated compatibility catalogue.
+
+Start with useful packages such as:
+
+- NumPy.
+- Pillow.
+- Pandas where compatible.
+- SciPy where compatible.
+- Matplotlib where compatible.
+- SymPy.
+- Requests.
+- NetworkX.
+- Pure-Python scientific and utility libraries.
+
+Do not promise compatibility for every desktop Python package.
+
+Allow custom compatible wheel installation through an explicit trusted package workflow.
+
+7.3 Python workspace
+
+Create a complete mobile Python workspace.
+
+Features:
+
+- File explorer.
+- Directory explorer.
+- Python editor.
+- Syntax highlighting.
+- Indentation.
+- Search.
+- Replace.
+- Multi-file projects.
+- Script execution.
+- Console output.
+- Error display.
+- Traceback navigation.
+- Script history.
+- Package imports.
+- Project templates.
+- File creation.
+- File rename.
+- File deletion.
+- Directory creation.
+- Directory rename.
+- Directory deletion.
+
+Support ".py", ".json", ".csv", ".txt", ".md", ".npy", ".npz", ".png", ".jpg" and other supported data files.
+
+The editor should be compact and optimized for a phone.
+
+7.4 Python execution engine
+
+Implement a Python execution service.
+
+Suggested interface:
+
+interface PythonExecutionService {
+    suspend fun execute(
+        request: PythonExecutionRequest
+    ): PythonExecutionResult
+
+    suspend fun cancel(
+        executionId: String
+    )
+
+    fun observeExecution(
+        executionId: String
+    ): Flow<PythonExecutionEvent>
+}
+
+Python execution requests should support:
+
+- Code.
+- Script path.
+- Project ID.
+- Working directory.
+- Arguments.
+- Environment variables from an approved set.
+- Input data references.
+- Timeout.
+- Memory/output limits where enforceable.
+- Execution mode.
+- Permission scope.
+
+Execution results should include:
+
+- Execution ID.
+- Exit status.
+- Standard output.
+- Standard error.
+- Return value when serializable.
+- Created/modified file references.
+- Execution duration.
+- Traceback.
+- Warnings.
+- Cancellation status.
+
+Run Python work away from the UI thread.
+
+7.5 Persistent Python sessions
+
+Support:
+
+- One-shot script execution.
+- Persistent named Python sessions.
+- Session variables.
+- Imported module reuse.
+- Session reset.
+- Session inspection.
+- Session cleanup.
+
+Do not share one mutable Python namespace across unrelated projects.
+
+Implement a session manager.
+
+7.6 Python and NumPy integration with model inference
+
+This is a major feature.
+
+Allow Python scripts to:
+
+1. Load a dataset.
+2. Generate NumPy arrays.
+3. Preprocess data.
+4. Construct structured model inputs.
+5. Invoke ExecuTorch inference through the application service bridge.
+6. Receive output tensors.
+7. Perform NumPy postprocessing.
+8. Save the results.
+9. Create an experiment record.
+
+Example conceptual workflow:
+
+import numpy as np
+from execlab import models, experiments
+
+model = models.load("my_model")
+
+x = np.random.randn(1, 128).astype(np.float32)
+
+result = model.run(
+    inputs={"features": x},
+    backend="auto"
+)
+
+output = result.outputs["prediction"]
+
+print(output.shape)
+print(np.argmax(output))
+
+experiments.save(
+    name="random_feature_test",
+    result=result
+)
+
+The "execlab" Python package is an application-provided SDK, not an assumption that ExecuTorch itself exposes this Python API.
+
+Implement the bridge properly.
+
+Avoid serializing huge arrays through JSON. Use typed binary buffers, memory-aware conversion or managed tensor references.
+
+---
+
+PART VII — DIRECT PYTHON EXECUTION THROUGH MCP
+
+8. The key requirement: LLMs must be able to execute Python programs directly
+
+The MCP interface must provide a genuine Python execution capability.
+
+An LLM should be able to write a Python program and run it through MCP without using Bash, Termux commands or a shell.
+
+This is a primary feature, not an optional extension.
+
+The LLM should be able to use Python to:
+
+- Create files.
+- Write scripts.
+- Rename files.
+- Move files.
+- Create directories.
+- Organize projects.
+- Read datasets.
+- Generate datasets.
+- Analyze data.
+- Create model inputs.
+- Execute inference.
+- Save results.
+- Modify configuration files.
+- Build reports.
+- Run numerical experiments.
+- Automate multi-step workflows.
+
+8.1 Essential MCP Python tools
+
+Implement the following tools.
+
+"python.execute"
+
+Execute supplied Python code.
+
+Suggested arguments:
+
+{
+  "project_id": "project_001",
+  "code": "print('Hello from Python')",
+  "working_directory": "workspace",
+  "arguments": [],
+  "timeout_seconds": 30,
+  "session_id": null,
+  "permissions": {
+    "filesystem": "project",
+    "network": false
+  }
+}
+
+Return:
+
+- Execution ID.
+- Exit status.
+- Standard output.
+- Standard error.
+- Return value.
+- Duration.
+- Files changed.
+- Traceback if failed.
+
+"python.run_file"
+
+Execute a Python script already stored in the workspace.
+
+Arguments:
+
+- Project ID.
+- Script path.
+- Arguments.
+- Session ID.
+- Timeout.
+- Permission scope.
+
+"python.create_file"
+
+Create a file using a supplied path and content.
+
+"python.read_file"
+
+Read a file and return its contents or a selected range.
+
+"python.write_file"
+
+Write or replace file content.
+
+"python.rename_path"
+
+Rename a file or directory.
+
+"python.move_path"
+
+Move a file or directory.
+
+"python.delete_path"
+
+Delete a selected path after validating permissions.
+
+"python.create_directory"
+
+Create a directory.
+
+"python.list_directory"
+
+List directory contents.
+
+"python.search_workspace"
+
+Search files and content within the permitted workspace.
+
+"python.install_package"
+
+Install a compatible package through the package manager.
+
+"python.list_packages"
+
+Return installed packages and versions.
+
+"python.get_execution"
+
+Retrieve a previous execution result.
+
+"python.cancel_execution"
+
+Cancel a running script.
+
+"python.list_sessions"
+
+List Python sessions.
+
+"python.reset_session"
+
+Reset a named session.
+
+8.2 Prefer direct Python execution over shell access
+
+Do not implement a general Bash execution tool.
+
+The default programmatic workflow should be Python.
+
+For example, an LLM should be able to accomplish this through a single Python program:
+
+from pathlib import Path
+
+project = Path("workspace/experiment")
+
+project.mkdir(parents=True, exist_ok=True)
+
+(project / "config.json").write_text(
+    '{"model": "test", "backend": "auto"}'
+)
+
+(project / "run.py").write_text(
+    "print('Experiment initialized')"
+)
+
+print("Project created:", project)
+
+The application must execute this program using Chaquopy and report the resulting filesystem changes.
+
+Do not ask the LLM to use Bash to perform routine project management.
+
+8.3 Python execution and filesystem synchronization
+
+All Python filesystem operations must be visible to the application.
+
+When a script creates or modifies files:
+
+1. The Python runner detects the changed paths.
+2. The filesystem service validates them.
+3. The shared repository updates file metadata.
+4. Events are emitted.
+5. The UI file explorer refreshes.
+6. MCP file listings immediately reflect the changes.
+
+The same must work in reverse.
+
+When a user edits a file in the UI, Python and MCP must read the latest content.
+
+Avoid stale in-memory file listings.
+
+8.4 Safe execution model
+
+Python execution is powerful and must be permission-controlled.
+
+Chaquopy executes inside the Android application process by default. Do not falsely describe an embedded Python interpreter as a secure sandbox.
+
+Implement:
+
+- Project-scoped filesystem access by default.
+- Canonical path validation.
+- Protection against path traversal.
+- No implicit access to arbitrary Android private data.
+- Network disabled by default for MCP-triggered code.
+- Explicit network permission grants.
+- Execution timeouts.
+- Output size limits.
+- Memory safeguards where enforceable.
+- Cancellation checks.
+- Per-project execution isolation.
+- Session isolation.
+- Audit logs.
+- Explicit approval for destructive operations outside a project workspace.
+- No unrestricted shell or subprocess execution by default.
+- No automatic access to authentication tokens, passwords or application secrets.
+
+For stronger isolation, investigate a dedicated Android isolated-process service and explicit file/URI grants. Do not assume that a restricted Python globals dictionary or AST filter is a secure sandbox.
+
+Provide a clear trust model:
+
+- Trusted user scripts.
+- LLM-generated scripts awaiting approval.
+- Approved project-scoped scripts.
+- Restricted automated jobs.
+
+The user must be able to inspect the program before execution when approval is required.
+
+8.5 Long-running Python jobs
+
+Do not block an MCP request while a long script executes.
+
+Use asynchronous execution jobs.
+
+Lifecycle:
+
+queued
+  |
+running
+  |
+  +-- completed
+  +-- failed
+  +-- cancelled
+  +-- timed_out
+
+Expose:
+
+- Job ID.
+- Progress.
+- Output stream.
+- Logs.
+- Runtime.
+- Changed files.
+- Cancellation.
+- Final result.
+
+Provide "python.get_execution" and "python.cancel_execution".
+
+---
+
+PART VIII — MCP CONTROL PLANE
+
+9. Full MCP architecture
+
+MCP should expose the application as a programmable development environment.
+
+Do not build a handful of manually selected tools that only cover the current UI.
+
+Use domain-oriented tools.
+
+9.1 Project tools
+
+- "project.create"
+- "project.list"
+- "project.get"
+- "project.update"
+- "project.rename"
+- "project.delete"
+- "project.export"
+- "project.import"
+
+9.2 Filesystem tools
+
+- "filesystem.list"
+- "filesystem.read"
+- "filesystem.write"
+- "filesystem.create"
+- "filesystem.rename"
+- "filesystem.move"
+- "filesystem.delete"
+- "filesystem.search"
+- "filesystem.get_metadata"
+
+9.3 Python tools
+
+Implement every tool listed in Part VII.
+
+9.4 Model tools
+
+- "model.import"
+- "model.list"
+- "model.inspect"
+- "model.validate"
+- "model.get_methods"
+- "model.get_schema"
+- "model.load"
+- "model.unload"
+- "model.remove"
+- "model.compare"
+
+9.5 Inference tools
+
+- "inference.run"
+- "inference.batch"
+- "inference.stream_start"
+- "inference.stream_stop"
+- "inference.session_create"
+- "inference.session_reset"
+- "inference.session_inspect"
+- "inference.cancel"
+
+9.6 Tensor tools
+
+- "tensor.create"
+- "tensor.inspect"
+- "tensor.transform"
+- "tensor.compare"
+- "tensor.load"
+- "tensor.save"
+
+9.7 Dataset tools
+
+- "dataset.import"
+- "dataset.list"
+- "dataset.inspect"
+- "dataset.preview"
+- "dataset.transform"
+- "dataset.split"
+- "dataset.export"
+
+9.8 Hardware tools
+
+- "hardware.inspect"
+- "hardware.backends"
+- "hardware.compatibility"
+- "hardware.telemetry"
+- "hardware.benchmark"
+- "hardware.compare"
+
+9.9 Experiment tools
+
+- "experiment.create"
+- "experiment.list"
+- "experiment.get"
+- "experiment.compare"
+- "experiment.replay"
+- "experiment.export"
+
+9.10 Job tools
+
+- "job.list"
+- "job.get"
+- "job.cancel"
+- "job.logs"
+- "job.progress"
+
+9.11 Application state tools
+
+- "app.get_state"
+- "app.get_events"
+- "app.get_capabilities"
+- "app.get_diagnostics"
+
+These tools allow an LLM to understand what the application is currently doing.
+
+9.12 MCP resources
+
+Expose resources for:
+
+- Application status.
+- Hardware information.
+- Model registry.
+- Project tree.
+- Python packages.
+- Runtime capabilities.
+- Active inference sessions.
+- Active jobs.
+- Experiment history.
+- Runtime logs.
+- Current application configuration.
+
+9.13 MCP protocol requirements
+
+Implement a standards-compliant MCP server.
+
+Support:
+
+- Tool discovery.
+- Strict JSON input schemas.
+- Structured content.
+- Consistent error codes.
+- Resources.
+- Resource updates where supported.
+- Progress reporting.
+- Cancellation.
+- Long-running jobs.
+- Request correlation.
+- Version compatibility.
+- Authentication for remote connections.
+
+Do not make core application functions dependent on an autonomous agent.
+
+Every operation must be directly callable as an individual MCP tool.
+
+---
+
+PART IX — PYTHON APPLICATION SDK
+
+10. Build an "execlab" Python SDK
+
+Provide a simple, documented Python interface so that LLMs and user scripts can interact with the application without manually constructing low-level MCP payloads.
+
+Suggested modules:
+
+execlab/
+    __init__.py
+    projects.py
+    filesystem.py
+    models.py
+    inference.py
+    tensors.py
+    datasets.py
+    experiments.py
+    hardware.py
+    jobs.py
+    events.py
+
+Example:
+
+import execlab
+
+print(execlab.app.status())
+
+models = execlab.models.list()
+
+model = execlab.models.load("my_model")
+
+result = model.run(
+    inputs={
+        "input_ids": ...,
+        "attention_mask": ...
+    },
+    backend="auto"
+)
+
+print(result.summary())
+
+Example project automation:
+
+from execlab import filesystem
+
+filesystem.mkdir("experiments/test_01")
+
+filesystem.write(
+    "experiments/test_01/notes.md",
+    "# First experiment"
+)
+
+filesystem.rename(
+    "experiments/test_01/notes.md",
+    "experiments/test_01/experiment.md"
+)
+
+The SDK must call the same Kotlin application services as the UI and MCP.
+
+Do not build a separate file manager or inference implementation in Python.
+
+---
+
+PART X — USER INTERFACE DESIGN
+
+11. Design philosophy
+
+Build a premium, compact, technically sophisticated mobile interface.
+
+The interface should resemble a combination of:
+
+- A professional mobile IDE.
+- A machine-learning experimentation environment.
+- A hardware diagnostics studio.
+- A modern automation workspace.
+
+Design direction:
+
+- Dark-first interface.
+- Neutral charcoal and deep graphite surfaces.
+- Subtle glass-like layering.
+- Clear typography.
+- Compact information density.
+- Thin borders.
+- Restrained accent colours.
+- Smooth transitions.
+- Minimal decorative cards.
+- No childish illustrations.
+- No excessive gradients.
+- No oversized empty dashboard panels.
+
+The UI must be functional before decorative.
+
+11.1 Primary navigation
+
+Create the following main sections:
+
+1. Home.
+2. Workspace.
+3. Models.
+4. Inference.
+5. Python.
+6. Datasets.
+7. Hardware.
+8. Experiments.
+9. MCP.
+10. Settings.
+
+Use a compact navigation system suitable for Android phones.
+
+Allow secondary sections to use tabs or contextual navigation.
+
+11.2 Home dashboard
+
+Show:
+
+- Active project.
+- Recently used models.
+- Python runtime status.
+- NumPy status.
+- ExecuTorch runtime status.
+- Active backend.
+- Hardware summary.
+- Active jobs.
+- Recent experiments.
+- MCP connection status.
+- Recent events.
+
+Every status must come from actual runtime state.
+
+11.3 Workspace
+
+The workspace should contain:
+
+- Project selector.
+- File explorer.
+- Editor.
+- Python execution panel.
+- Output panel.
+- Recent files.
+- Project metadata.
+
+Allow split layouts where screen size permits.
+
+On smaller phones, use compact switchable panels.
+
+11.4 Model Library
+
+Show:
+
+- Model name.
+- Format.
+- Size.
+- Runtime.
+- Methods.
+- Input/output summary.
+- Backend compatibility.
+- Validation status.
+
+Provide import and inspect actions.
+
+11.5 Inference Workbench
+
+Create an adaptive inference screen.
+
+Sections:
+
+Model
+
+- Model selection.
+- Method selection.
+- Runtime status.
+
+Input
+
+- Automatically generated form.
+- Tensor editor.
+- Multiple input management.
+- Dynamic shape settings.
+- Input presets.
+
+Execution
+
+- Backend selection.
+- Execution options.
+- Run.
+- Batch.
+- Streaming.
+- Cancellation.
+
+Output
+
+- Structured output viewer.
+- Tensor visualizer.
+- Numerical statistics.
+- Performance details.
+- Error details.
+
+11.6 Python IDE
+
+Build:
+
+- Project explorer.
+- Multi-file editor.
+- Syntax highlighting.
+- Run control.
+- Stop control.
+- Console.
+- Traceback display.
+- Variable inspection where practical.
+- Package manager.
+- Python environment status.
+
+The editor must support mobile typing comfortably.
+
+Use an expandable bottom console.
+
+11.7 Hardware center
+
+Show:
+
+- CPU.
+- GPU.
+- Vulkan.
+- ExecuTorch delegates.
+- Memory.
+- Thermal information.
+- Backend compatibility.
+- Actual execution backend.
+- Benchmark results.
+
+Do not confuse detected hardware with active hardware.
+
+11.8 MCP control center
+
+Show:
+
+- MCP server status.
+- Connection details.
+- Connected clients.
+- Available tools.
+- Recent requests.
+- Request history.
+- Active jobs.
+- Python execution history.
+- Permission grants.
+- Event log.
+- Errors.
+
+Provide controls to enable or disable specific MCP capabilities.
+
+Show when an LLM changes something in the app.
+
+11.9 Live synchronization indicators
+
+When a change originates from MCP or Python, update the UI immediately.
+
+Use small, unobtrusive indicators:
+
+- MCP updated.
+- Python modified.
+- Job running.
+- Configuration synchronized.
+- File changed externally.
+
+Never require manual refresh.
+
+---
+
+PART XI — JOBS AND AUTOMATION
+
+12. Unified job manager
+
+All long-running operations should use one job architecture.
+
+Job types:
+
+- Python execution.
+- Model import.
+- Model export.
+- Inference batch.
+- Benchmark.
+- Dataset processing.
+- Training.
+- Streaming inference.
+- File operation.
+- Automation workflow.
+
+Every job should expose:
+
+- ID.
+- Type.
+- Status.
+- Progress.
+- Start time.
+- End time.
+- Logs.
+- Result.
+- Errors.
+- Cancellation support.
+
+Persist job metadata.
+
+Do not keep all long-running tasks tied to an Activity lifecycle.
+
+Use foreground services only when Android execution requirements justify them, and WorkManager for suitable deferrable jobs.
+
+12.1 Automation
+
+Allow users and LLMs to construct multi-step workflows using application services and Python.
+
+Example:
+
+Create project
+    ↓
+Generate dataset using Python
+    ↓
+Import dataset
+    ↓
+Prepare model inputs
+    ↓
+Run inference
+    ↓
+Analyze outputs using NumPy
+    ↓
+Save experiment
+    ↓
+Generate report
+
+Workflows must be observable and cancellable.
+
+Every step should return a structured result.
+
+Do not make workflow execution dependent on an autonomous agent.
+
+---
+
+PART XII — STORAGE AND DATA MANAGEMENT
+
+13. Storage design
+
+Use app-private storage for internal project data.
+
+Use Android Storage Access Framework for user-selected external files.
+
+Separate:
+
+- Application configuration.
+- Projects.
+- Python packages.
+- Model artifacts.
+- Datasets.
+- Experiments.
+- Logs.
+- Temporary tensors.
+- Cache.
+
+Provide storage usage inspection.
+
+Support import/export of complete project bundles.
+
+Avoid storing large tensor arrays as JSON.
+
+Use binary formats and managed file references.
+
+Provide backup and recovery functionality where practical.
+
+---
+
+PART XIII — SECURITY AND PERMISSIONS
+
+14. Security architecture
+
+Treat MCP clients and generated Python programs as potentially untrusted.
+
+Implement:
+
+- Localhost-only default server binding.
+- Authentication for remote access.
+- Explicit remote access configuration.
+- Project-scoped file permissions.
+- No unrestricted filesystem access.
+- No unrestricted shell.
+- Network disabled by default for generated code.
+- Explicit network permission.
+- Explicit destructive-operation confirmation where necessary.
+- File size limits.
+- Request size limits.
+- Python execution timeouts.
+- Audit logging.
+- Session isolation.
+- Secret redaction.
+- Secure token storage.
+
+Never expose application secrets to Python scripts or MCP responses by default.
+
+Do not claim embedded Python is a secure sandbox.
+
+For high-risk untrusted execution, investigate Android isolated-process execution with explicit IPC and content URI grants. Clearly document any remaining limitations.
+
+---
+
+PART XIV — BUILD CONFIGURATION AND COMPATIBILITY
+
+15. Android configuration
+
+Use a consistent, tested build stack.
+
+The Chaquopy integration must be applied to only one module.
+
+Start with a candidate configuration:
+
+Chaquopy: 17.2.0
+Python: 3.13
+NumPy: 1.26.2
+minSdk: 24
+ABI: arm64-v8a
+
+Use compatible Android Gradle Plugin and Gradle versions.
+
+The application should target a modern Android SDK while keeping its minimum API compatible with the selected Python runtime.
+
+ExecuTorch Android AAR documentation lists ARM64 and x86_64 variants; ensure ABI packaging is compatible with the selected Chaquopy Python runtime.
+
+For Python 3.12 and newer, Chaquopy currently supports 64-bit ABIs only. Therefore, do not claim 32-bit support for the Python-enabled build unless a separately validated configuration is provided.
+
+Keep dependency versions pinned and documented.
+
+Do not use arbitrary "latest" versions.
+
+15.1 NumPy verification
+
+Create a startup diagnostic:
+
+import sys
+import platform
+import numpy as np
+
+print("Python:", sys.version)
+print("Platform:", platform.platform())
+print("NumPy:", np.__version__)
+
+x = np.array([[1, 2], [3, 4]], dtype=np.float32)
+
+print("Shape:", x.shape)
+print("Dtype:", x.dtype)
+print("Matrix multiplication:", x @ x)
+
+Run it on a physical ARM64 Android device.
+
+Verify:
+
+- Import success.
+- Native library loading.
+- Array operations.
+- Matrix multiplication.
+- Serialization.
+- Kotlin/Python array transfer.
+- Memory behaviour.
+
+Do not mark Python integration complete until these tests pass.
+
+---
+
+PART XV — TESTING AND ACCEPTANCE CRITERIA
+
+16. Essential end-to-end tests
+
+Test A: Python and NumPy
+
+1. Launch the app.
+2. Start Python.
+3. Import NumPy.
+4. Create an array.
+5. Perform matrix operations.
+6. Display results in the UI.
+7. Save a ".npy" file.
+8. Read it again.
+9. Verify exact values.
+
+Test B: MCP Python execution
+
+1. Connect an MCP client.
+2. Call "python.execute".
+3. Create a Python file.
+4. Create a directory.
+5. Rename the file.
+6. Write a JSON file.
+7. Return execution output.
+8. Verify all files appear immediately in the UI.
+9. Verify MCP directory listing returns the same files.
+
+Test C: Live synchronization in reverse
+
+1. Create a file through the UI.
+2. Read it through MCP.
+3. Modify it through Python.
+4. Verify UI content updates.
+5. Rename it through MCP.
+6. Verify the UI explorer updates.
+7. Verify the new path is visible through Python.
+
+Test D: ExecuTorch inference
+
+1. Import a genuine ".pte" model.
+2. Inspect its methods.
+3. Inspect input/output schemas.
+4. Create multiple inputs.
+5. Run inference.
+6. Inspect every output.
+7. Compare CPU and compatible GPU execution.
+8. Record backend and latency.
+
+Test E: Python-to-ExecuTorch bridge
+
+1. Create NumPy input arrays.
+2. Pass them through the application model SDK.
+3. Execute an actual ExecuTorch model.
+4. Return outputs to Python.
+5. Perform NumPy postprocessing.
+6. Display results in the UI.
+7. Save the experiment.
+
+Test F: MCP-to-model-to-UI
+
+1. Import a model through MCP.
+2. Verify the model appears in the UI.
+3. Change a model setting through MCP.
+4. Verify the UI updates.
+5. Execute inference through MCP.
+6. Verify the result appears in the UI.
+7. Compare the result retrieved through MCP with the displayed result.
+
+Test G: Concurrency
+
+Test:
+
+- UI and MCP changing different resources.
+- UI and MCP changing the same resource.
+- Multiple Python jobs.
+- Model inference while Python processes data.
+- Cancellation.
+- App backgrounding.
+- Process restart.
+- Session recovery.
+
+---
+
+PART XVI — IMPLEMENTATION ROADMAP
+
+Phase 1 — Foundation
+
+- New project creation.
+- Modular architecture.
+- Room database.
+- Repository pattern.
+- Shared application services.
+- Event bus.
+- StateFlow synchronization.
+- Job manager.
+
+Phase 2 — Python runtime
+
+- Chaquopy integration.
+- Python 3.13.
+- NumPy 1.26.2.
+- Package diagnostics.
+- Python service.
+- Python SDK.
+- Workspace.
+- File management.
+- Execution history.
+
+Phase 3 — MCP infrastructure
+
+- MCP server.
+- Tool registry.
+- Project tools.
+- Filesystem tools.
+- Python execution tools.
+- Job tools.
+- Event/resource support.
+- Shared service integration.
+
+Phase 4 — ExecuTorch
+
+- Runtime integration.
+- JNI/native bridge.
+- Model registry.
+- Model inspection.
+- Structured tensor system.
+- Universal inference.
+- Output inspection.
+
+Phase 5 — Hardware
+
+- CPU detection.
+- GPU detection.
+- Vulkan.
+- XNNPACK.
+- Backend compatibility.
+- Delegate reporting.
+- Benchmarks.
+
+Phase 6 — Inference Workbench
+
+- Adaptive inputs.
+- Dynamic shape controls.
+- Multiple inputs.
+- Multiple outputs.
+- Tensor visualizer.
+- Streaming and stateful inference.
+
+Phase 7 — Python/Model integration
+
+- NumPy-to-tensor conversion.
+- Tensor-to-NumPy conversion.
+- "execlab" SDK.
+- Python-driven inference.
+- Dataset processing.
+- Experiment automation.
+
+Phase 8 — Full UI
+
+- Home.
+- Workspace.
+- Python IDE.
+- Model library.
+- Inference.
+- Hardware.
+- Experiments.
+- MCP control center.
+
+Phase 9 — Reliability
+
+- Security.
+- Permissions.
+- Concurrency.
+- Resource management.
+- End-to-end tests.
+- Physical-device validation.
+- Documentation.
+
+---
+
+PART XVII — FINAL PRODUCT REQUIREMENTS
+
+The application is not complete until all of the following are demonstrably functional:
+
+1. It runs a real embedded Python interpreter.
+2. NumPy imports and performs actual numerical operations on-device.
+3. Python scripts can be created and executed from the UI.
+4. Python scripts can be created and executed through MCP.
+5. MCP can perform file and directory operations through Python and application services.
+6. Python-created files immediately appear in the UI.
+7. UI-created files are immediately accessible through Python and MCP.
+8. A genuine ExecuTorch ".pte" model can be imported and executed.
+9. Multiple model inputs and outputs are handled correctly.
+10. Dynamic dimensions are respected when supported by the exported model.
+11. Backend selection and actual execution are reported accurately.
+12. NumPy arrays can be passed to and returned from the model runtime.
+13. MCP can manage models, Python, datasets, files, jobs and experiments.
+14. Every MCP operation uses the same application services as the UI.
+15. Changes made through MCP are reflected live in the UI.
+16. Changes made through the UI are visible through MCP immediately.
+17. Long-running operations can be monitored and cancelled.
+18. The system handles errors and resource limits without freezing the application.
+19. Security and filesystem permissions are enforced.
+20. The app has been tested on a real Android device.
+
+Final instruction to the coding agent
+
+Build this as a new application. Do not inherit the architectural limitations of the previous application.
+
+Do not begin by implementing a large UI with placeholder buttons.
+
+First establish the shared application service architecture, reactive state model, Python runtime, model runtime and MCP execution layer.
+
+Then build the interface around those working capabilities.
+
+Do not claim a feature is complete because its class or screen exists. Every feature must have a working execution path and an integration test.
+
+Use actual ExecuTorch, actual Chaquopy, actual NumPy and actual MCP requests.
+
+Keep the application modular, extensible and mobile-first.
+
+The final result should feel like a compact AI development workstation that an individual can operate manually while any compatible LLM can programmatically control its capabilities through MCP.
+
+The UI and MCP are two interfaces to the same living application — never two separate systems.
