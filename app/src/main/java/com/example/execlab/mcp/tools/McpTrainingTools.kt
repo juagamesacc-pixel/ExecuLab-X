@@ -40,17 +40,18 @@ class McpTrainingTools(
     McpToolDefinition(
       name = "training.create_model",
       category = "training",
-      description = "Create a trainable model architecture project (MLP classifier, MLP regressor, linear/logistic, or custom Python).",
+      description = "Create a trainable model architecture (MLP, Conv1D sequence, Residual MLP, Text classifier, linear/logistic, or custom Python).",
       inputSchema = jsonSchema(
         mapOf(
           "project_id" to prop("string", "Project ID"),
           "name" to prop("string", "Model project name"),
-          "framework" to prop("string", "native_kotlin_mlp|python_numpy_nn|python_custom_script"),
-          "architecture_type" to prop("string", "mlp_classifier|mlp_regressor|linear_logistic|custom_python"),
+          "framework" to prop("string", "burn_native|native_kotlin_mlp|python_numpy_nn|python_custom_script"),
+          "architecture_type" to prop("string", "mlp_classifier|conv1d_sequence|residual_mlp|text_classifier|mlp_regressor|linear_logistic|custom_python"),
           "input_dim" to prop("integer", "Input feature dimension"),
           "output_dim" to prop("integer", "Output dimension / classes"),
           "hidden_units" to prop("array", "Hidden layer widths e.g. [16, 8]"),
-          "hidden_activation" to prop("string", "relu|tanh|sigmoid|linear"),
+          "hidden_activation" to prop("string", "relu|gelu|tanh|sigmoid|linear"),
+          "layer_type" to prop("string", "linear|conv1d|layernorm|residual"),
           "loss_function" to prop("string", "cross_entropy|mse|bce"),
           "optimizer" to prop("string", "adam|sgd"),
           "notes" to prop("string", "Notes"),
@@ -63,17 +64,23 @@ class McpTrainingTools(
       val outDim = args.optInt("output_dim", if (arch == "mlp_regressor") 1 else 3)
       val hiddenArr = args.optJSONArray("hidden_units")
       val hidden = if (hiddenArr != null) List(hiddenArr.length()) { hiddenArr.getInt(it) } else listOf(16, 8)
+      val layerType = args.optString("layer_type").takeIf { it.isNotBlank() } ?: when (arch) {
+        "conv1d_sequence" -> "conv1d"
+        "residual_mlp" -> "residual"
+        else -> "linear"
+      }
       val layers = TrainingJsonCodec.buildDefaultLayers(
         architectureType = arch,
         inputDim = inDim,
         outputDim = outDim,
         hiddenUnits = hidden,
         hiddenActivation = args.optString("hidden_activation", "relu"),
+        layerType = layerType,
       )
       val m = trainingService.createTrainingModel(
         projectId = resolveProjectId(args),
         name = args.getString("name"),
-        framework = args.optString("framework", "native_kotlin_mlp"),
+        framework = args.optString("framework", "burn_native"),
         architectureType = arch,
         inputDim = inDim,
         outputDim = outDim,
@@ -96,7 +103,7 @@ class McpTrainingTools(
           "dataset_id" to prop("string", "Dataset ID"),
           "feature_columns" to prop("array", "List of feature column names"),
           "label_column" to prop("string", "Target label column name"),
-          "engine_path" to prop("string", "native_kotlin|python_numpy"),
+          "engine_path" to prop("string", "burn_native|native_kotlin|python_numpy"),
           "train_ratio" to prop("number", "Train split ratio"),
           "val_ratio" to prop("number", "Val split ratio"),
           "test_ratio" to prop("number", "Test split ratio"),
@@ -140,7 +147,7 @@ class McpTrainingTools(
         labelColumn = args.getString("label_column"),
         splitConfig = split,
         hyperparams = hyper,
-        enginePath = args.optString("engine_path", "native_kotlin"),
+        enginePath = args.optString("engine_path", "burn_native"),
         source = EventSource.MCP,
       )
       trainingJobJson(job)
@@ -157,7 +164,7 @@ class McpTrainingTools(
           "dataset_id" to prop("string", "Dataset ID"),
           "feature_columns" to prop("array", "Feature column names"),
           "label_column" to prop("string", "Target label column name"),
-          "engine_path" to prop("string", "native_kotlin|python_numpy"),
+          "engine_path" to prop("string", "burn_native|native_kotlin|python_numpy"),
           "epochs" to prop("integer", "Epoch count"),
           "batch_size" to prop("integer", "Batch size"),
           "learning_rate" to prop("number", "Learning rate"),
@@ -212,7 +219,7 @@ class McpTrainingTools(
           labelColumn = args.getString("label_column"),
           splitConfig = SplitConfig(),
           hyperparams = hyper,
-          enginePath = args.optString("engine_path", "native_kotlin"),
+          enginePath = args.optString("engine_path", "burn_native"),
           resumeFromCheckpointId = args.optString("resume_checkpoint_id").takeIf { it.isNotBlank() },
           waitForCompletion = wait,
           source = EventSource.MCP,
@@ -353,7 +360,7 @@ class McpTrainingTools(
     McpToolDefinition(
       name = "training.export_model",
       category = "training",
-      description = "Run the 10-stage model export pipeline (.pte via remote exporter or verified local bundle + AOT script) and register in Model Library.",
+      description = "Export a trained model directly to weights JSON (.weights.json) or portable weight bundle (.zip) and register in Model Library.",
       inputSchema = jsonSchema(
         mapOf(
           "training_model_id" to prop("string", "Training model ID"),
@@ -361,8 +368,8 @@ class McpTrainingTools(
           "input_name" to prop("string", "Input tensor name"),
           "dtype" to prop("string", "Input dtype (default float32)"),
           "shape" to prop("array", "Export input shape e.g. [1, 4]"),
-          "target_backend" to prop("string", "xnnpack|vulkan|cpu_ref"),
-          "remote_exporter_url" to prop("string", "Optional remote ExecuTorch export server URL for .pte lowering"),
+          "target_backend" to prop("string", "auto|vulkan|xnnpack|cpu_ref"),
+          "export_format" to prop("string", "weights_json|bundle"),
           "register" to prop("boolean", "Register in Model Library (default true)"),
         ),
         required = listOf("training_model_id"),
@@ -377,8 +384,8 @@ class McpTrainingTools(
           inputName = args.optString("input_name", "features"),
           dtype = args.optString("dtype", "float32"),
           shape = shape,
-          targetBackend = args.optString("target_backend", "xnnpack"),
-          remoteExporterUrl = args.optString("remote_exporter_url", ""),
+          targetBackend = args.optString("target_backend", "auto"),
+          exportFormat = args.optString("export_format", "weights_json"),
         ),
         registerInLibrary = args.optBoolean("register", true),
         source = EventSource.MCP,

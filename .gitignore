@@ -1,18 +1,50 @@
+# Gradle / Kotlin / Android Build Outputs
 *.iml
-.gradle
-.kotlin
-/local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
+.gradle/
+.kotlin/
+/build/
+app/build/
+**/build/
+.build-outputs/
+/captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# IDE & OS Files
+.idea/
 .DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Local Config, Keystores & Secrets
 local.properties
+/local.properties
 .env
 debug.keystore
+*.jks
+!debug.keystore.base64
+
+# Rust & CI Native Binary Staging / Injection
+rust/**/target/
+build-artifacts/
+app/src/main/jniLibs/
+*.so
+
+# Extra / Non-Runtime Assets & Tests (CI builds APK directly without tests)
+/public/
+public/
+app/src/test/
+app/src/androidTest/
+
+# Logs & Crash Dumps
+*.log
+hs_err_pid*
+replay_pid*
+*.hprof

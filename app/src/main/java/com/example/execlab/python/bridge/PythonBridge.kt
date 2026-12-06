@@ -11,7 +11,6 @@ import com.example.execlab.core.jobmanager.JobService
 import com.example.execlab.core.permissions.SecurityService
 import com.example.execlab.data.repositories.AppStateRepository
 import com.example.execlab.executorch.hardware.HardwareService
-import com.example.execlab.executorch.runtime.ExecuTorchInputSpec
 import com.example.execlab.feature.datasets.DatasetService
 import com.example.execlab.feature.experiments.ExperimentService
 import com.example.execlab.model.benchmarking.BenchmarkService
@@ -19,6 +18,7 @@ import com.example.execlab.model.inference.InferenceService
 import com.example.execlab.model.registry.ModelService
 import com.example.execlab.model.tensor.NpyCodec
 import com.example.execlab.model.tensor.TensorService
+import com.example.execlab.runtime.RuntimeInputSpec
 import com.example.execlab.training.TrainingJsonCodec
 import com.example.execlab.training.TrainingService
 import kotlinx.coroutines.runBlocking
@@ -56,9 +56,14 @@ class PythonBridge(
       put("python_version", rt.pythonVersion)
       put("numpy_available", rt.numpyAvailable)
       put("numpy_version", rt.numpyVersion)
-      put("executorch_ready", rt.executorchReady)
+      put("burn_native_loaded", rt.burnNativeLoaded)
+      put("burn_version", rt.burnVersion)
+      put("vulkan_enabled", rt.vulkanEnabled)
+      put("vulkan_wgpu_ready", rt.vulkanWgpuReady)
       put("active_backend", rt.activeBackend)
       put("mcp_running", mcp.running)
+      put("tunnel_running", mcp.tunnelRunning)
+      put("tunnel_url", mcp.tunnelUrl ?: JSONObject.NULL)
       put("projects_count", stateRepository.projects.value.size)
       put("models_count", stateRepository.models.value.size)
       put("datasets_count", stateRepository.datasets.value.size)
@@ -68,10 +73,12 @@ class PythonBridge(
 
   fun getCapabilities(): String {
     val p = securityService.policy.value
+    val rt = stateRepository.runtimeStatus.value
     return JSONObject().apply {
       put("python", true)
-      put("numpy", stateRepository.runtimeStatus.value.numpyAvailable)
-      put("executorch", true)
+      put("numpy", rt.numpyAvailable)
+      put("burn_native", rt.burnNativeLoaded)
+      put("vulkan_wgpu", rt.vulkanWgpuReady)
       put("mcp_python", p.mcpPythonEnabled)
       put("mcp_models", p.mcpModelEnabled)
       put("mcp_filesystem", p.mcpFilesystemEnabled)
@@ -304,21 +311,21 @@ class PythonBridge(
 
   fun runInference(modelId: String, methodName: String, backendWire: String, specsJson: String): String = runBlocking {
     val arr = JSONArray(specsJson)
-    val specs = mutableListOf<ExecuTorchInputSpec>()
+    val specs = mutableListOf<RuntimeInputSpec>()
     for (i in 0 until arr.length()) {
       val obj = arr.getJSONObject(i)
       val name = obj.optString("name", "input_$i")
       when (obj.optString("kind", "tensor")) {
-        "none" -> specs.add(ExecuTorchInputSpec(name, TensorDtype.FLOAT32, emptyList(), isNone = true))
-        "bool" -> specs.add(ExecuTorchInputSpec(name, TensorDtype.BOOL, emptyList(), scalarBool = obj.getBoolean("value")))
-        "int" -> specs.add(ExecuTorchInputSpec(name, TensorDtype.INT64, emptyList(), scalarInt = obj.getLong("value")))
-        "double" -> specs.add(ExecuTorchInputSpec(name, TensorDtype.FLOAT64, emptyList(), scalarDouble = obj.getDouble("value")))
-        "string" -> specs.add(ExecuTorchInputSpec(name, TensorDtype.UINT8, emptyList(), scalarString = obj.getString("value")))
+        "none" -> specs.add(RuntimeInputSpec(name, TensorDtype.FLOAT32, emptyList(), isNone = true))
+        "bool" -> specs.add(RuntimeInputSpec(name, TensorDtype.BOOL, emptyList(), scalarBool = obj.getBoolean("value")))
+        "int" -> specs.add(RuntimeInputSpec(name, TensorDtype.INT64, emptyList(), scalarInt = obj.getLong("value")))
+        "double" -> specs.add(RuntimeInputSpec(name, TensorDtype.FLOAT64, emptyList(), scalarDouble = obj.getDouble("value")))
+        "string" -> specs.add(RuntimeInputSpec(name, TensorDtype.UINT8, emptyList(), scalarString = obj.getString("value")))
         else -> {
           val tid = obj.getString("tensor_id")
           val t = tensorService.getTensor(tid) ?: throw IllegalArgumentException("Tensor not found: $tid")
           val decoded = NpyCodec.decode(File(t.dataFilePath).readBytes())
-          specs.add(ExecuTorchInputSpec(name, decoded.dtype, decoded.shape, rawLittleEndianBytes = decoded.rawLittleEndianBytes))
+          specs.add(RuntimeInputSpec(name, decoded.dtype, decoded.shape, rawLittleEndianBytes = decoded.rawLittleEndianBytes))
         }
       }
     }
@@ -487,7 +494,7 @@ class PythonBridge(
       logsText = logsText,
       notes = notes,
       latencyMs = latencyMs,
-      backendActual = if (modelId.isBlank()) "Python/NumPy" else "XNNPACK CPU",
+      backendActual = if (modelId.isBlank()) "Python/NumPy" else stateRepository.runtimeStatus.value.activeBackend,
       source = EventSource.PYTHON,
     )
     JSONObject().put("id", exp.id).put("name", exp.name).put("status", exp.status).toString()
@@ -567,7 +574,7 @@ class PythonBridge(
   fun benchmarkModel(modelId: String, method: String, backendWire: String, warmup: Int, runs: Int): String = runBlocking {
     val backend = BackendType.entries.firstOrNull { it.wireName.equals(backendWire, true) } ?: BackendType.XNNPACK
     val dummy = listOf(
-      ExecuTorchInputSpec(
+      RuntimeInputSpec(
         name = "input_0",
         dtype = TensorDtype.FLOAT32,
         shape = listOf(1, 4),

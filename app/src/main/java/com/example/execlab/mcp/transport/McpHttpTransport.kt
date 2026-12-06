@@ -33,6 +33,7 @@ class McpHttpTransport(
   private val securityService: SecurityService,
   private val stateRepository: AppStateRepository,
   private val eventBus: ApplicationEventBus,
+  private val tunnelActiveProvider: () -> Boolean = { false },
 ) {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var acceptJob: Job? = null
@@ -144,7 +145,11 @@ class McpHttpTransport(
       val authHeader = headers["authorization"]
       val bearer = authHeader?.removePrefix("Bearer ")?.trim()
       val isRemoteAddress = !socket.inetAddress.isLoopbackAddress
-      val requireAuth = policy.remoteAccessEnabled || isRemoteAddress
+      val isTunnelForwarded = tunnelActiveProvider() ||
+        headers.containsKey("cf-connecting-ip") ||
+        headers.containsKey("cf-ray") ||
+        headers.containsKey("x-forwarded-for")
+      val requireAuth = policy.authEnabled && (policy.remoteAccessEnabled || isRemoteAddress || isTunnelForwarded)
 
       when {
         httpMethod == "OPTIONS" -> {
@@ -155,16 +160,17 @@ class McpHttpTransport(
           writeHttpResponse(output, 200, "application/json", status)
         }
         path == "/mcp" && httpMethod == "POST" -> {
+          val unauthorized = requireAuth && bearer != policy.authToken
           val resp = mcpServer.handleJsonRpc(
             rawBody = body,
             clientLabel = socket.inetAddress.hostAddress ?: "localhost",
             bearerToken = bearer,
             requireAuth = requireAuth,
           )
-          if (resp.isEmpty()) {
-            writeHttpResponse(output, 202, "application/json", "")
-          } else {
-            writeHttpResponse(output, 200, "application/json", resp)
+          when {
+            unauthorized -> writeHttpResponse(output, 401, "application/json", resp)
+            resp.isEmpty() -> writeHttpResponse(output, 202, "application/json", "")
+            else -> writeHttpResponse(output, 200, "application/json", resp)
           }
         }
         path == "/sse" && httpMethod == "GET" -> {

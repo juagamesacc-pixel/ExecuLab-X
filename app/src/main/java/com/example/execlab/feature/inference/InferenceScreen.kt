@@ -26,9 +26,11 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Science
+import androidx.compose.material.icons.outlined.Sensors
 import androidx.compose.material.icons.outlined.Stream
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -56,7 +58,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.execlab.core.common.BackendType
 import com.example.execlab.core.common.ModelFormat
 import com.example.execlab.core.common.TensorDtype
-import com.example.execlab.executorch.runtime.ExecuTorchInputSpec
 import com.example.execlab.feature.workspace.EmptyStudioState
 import com.example.execlab.feature.workspace.ExecuLabViewModel
 import com.example.execlab.feature.workspace.SectionHeader
@@ -68,6 +69,9 @@ import com.example.execlab.feature.workspace.TensorHistogramCanvas
 import com.example.execlab.model.registry.InputPreprocessor
 import com.example.execlab.model.registry.InputRole
 import com.example.execlab.model.registry.ModelSchemaCodec
+import com.example.execlab.model.tensor.NpyCodec
+import com.example.execlab.multimodal.LiveStreamCapturePanel
+import com.example.execlab.runtime.RuntimeInputSpec
 import com.example.ui.theme.MonoFontFamily
 import org.json.JSONArray
 import org.json.JSONObject
@@ -86,19 +90,21 @@ fun InferenceScreen(viewModel: ExecuLabViewModel) {
   val slicePreview by viewModel.tensorSlicePreview.collectAsStateWithLifecycle()
   val diffResult by viewModel.tensorDiffResult.collectAsStateWithLifecycle()
 
-  val pteModels = models.filter { it.format == ModelFormat.EXECUTORCH_PTE.wireName }
-  var selectedModelId by remember(pteModels, preferredModelId) {
+  val runnableModels = models.filter {
+    it.format == ModelFormat.BURN_WEIGHTS.wireName || it.format == ModelFormat.MODEL_BUNDLE.wireName
+  }
+  var selectedModelId by remember(runnableModels, preferredModelId) {
     mutableStateOf(
-      preferredModelId?.takeIf { pid -> pteModels.any { it.id == pid } }
-        ?: pteModels.firstOrNull()?.id ?: ""
+      preferredModelId?.takeIf { pid -> runnableModels.any { it.id == pid } }
+        ?: runnableModels.firstOrNull()?.id ?: ""
     )
   }
   LaunchedEffect(preferredModelId) {
-    if (!preferredModelId.isNullOrBlank() && pteModels.any { it.id == preferredModelId }) {
+    if (!preferredModelId.isNullOrBlank() && runnableModels.any { it.id == preferredModelId }) {
       selectedModelId = preferredModelId!!
     }
   }
-  val selectedModel = pteModels.firstOrNull { it.id == selectedModelId } ?: pteModels.firstOrNull()
+  val selectedModel = runnableModels.firstOrNull { it.id == selectedModelId } ?: runnableModels.firstOrNull()
 
   val availableMethods = remember(selectedModel?.methodsJson) {
     runCatching {
@@ -127,9 +133,11 @@ fun InferenceScreen(viewModel: ExecuLabViewModel) {
   // Standard mode input states keyed by field index
   val textFieldValues = remember(selectedModel?.id) { mutableStateMapOf<Int, String>() }
   val shapeOverrides = remember(selectedModel?.id) { mutableStateMapOf<Int, String>() }
-  val preparedBinarySpecs = remember(selectedModel?.id) { mutableStateMapOf<Int, Pair<ExecuTorchInputSpec, String>>() }
+  val preparedBinarySpecs = remember(selectedModel?.id) { mutableStateMapOf<Int, Pair<RuntimeInputSpec, String>>() }
   var pendingImageIndex by remember { mutableStateOf<Int?>(null) }
+  var pendingVideoIndex by remember { mutableStateOf<Int?>(null) }
   var pendingFileIndex by remember { mutableStateOf<Int?>(null) }
+  var liveSensorInferenceEnabled by remember { mutableStateOf(false) }
 
   val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
     val idx = pendingImageIndex
@@ -137,6 +145,16 @@ fun InferenceScreen(viewModel: ExecuLabViewModel) {
     if (uri != null && idx != null) {
       val schema = inputSchemas.getOrNull(idx) ?: return@rememberLauncherForActivityResult
       viewModel.preprocessImageInput(uri, schema)?.let { pair ->
+        preparedBinarySpecs[idx] = pair
+      }
+    }
+  }
+  val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+    val idx = pendingVideoIndex
+    pendingVideoIndex = null
+    if (uri != null && idx != null) {
+      val schema = inputSchemas.getOrNull(idx) ?: return@rememberLauncherForActivityResult
+      viewModel.extractVideoInputSpec(uri, schema)?.let { pair ->
         preparedBinarySpecs[idx] = pair
       }
     }
@@ -163,7 +181,7 @@ fun InferenceScreen(viewModel: ExecuLabViewModel) {
   var seedText by remember { mutableStateOf("42") }
   var showSaveExpDialog by remember { mutableStateOf(false) }
 
-  fun assembleStandardSpecs(): List<ExecuTorchInputSpec> {
+  fun assembleStandardSpecs(): List<RuntimeInputSpec> {
     return inputSchemas.mapIndexed { idx, schema ->
       when (schema.role) {
         InputRole.TEXT -> InputPreprocessor.buildTextSpec(
@@ -234,18 +252,18 @@ fun InferenceScreen(viewModel: ExecuLabViewModel) {
       StudioCard {
         SectionHeader(
           title = "Model & Method",
-          subtitle = selectedModel?.let { "${modelMeta.category.label} • ${it.format}" } ?: "Select a validated .pte model",
+          subtitle = selectedModel?.let { "${modelMeta.category.label} • ${it.format}" } ?: "Select a Burn weights or bundle model",
           icon = Icons.Outlined.Tune,
         )
-        if (pteModels.isEmpty()) {
+        if (runnableModels.isEmpty()) {
           EmptyStudioState(
             icon = Icons.Outlined.Science,
-            title = "No Validated .pte Models",
-            hint = "Import an ExecuTorch .pte model in Models to run standard or batch inference, or switch to Advanced Mode for tensor experiments.",
+            title = "No Validated Burn Models",
+            hint = "Train & export a Burn model in Training Lab or import a .weights.json / .zip bundle in Models.",
           )
         } else {
           Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            pteModels.forEach { m ->
+            runnableModels.forEach { m ->
               FilterChip(
                 selected = m.id == selectedModel?.id,
                 onClick = { selectedModelId = m.id },
@@ -269,7 +287,7 @@ fun InferenceScreen(viewModel: ExecuLabViewModel) {
             ) {
               Icon(Icons.Outlined.WarningAmber, contentDescription = "Schema unavailable", tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(16.dp))
               Text(
-                "Schema metadata not embedded in .pte; using generic fallback form. Configure roles in Models if needed.",
+                "Schema metadata missing; using generic fallback form. Configure roles in Models if needed.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.tertiary,
               )
@@ -319,7 +337,7 @@ fun InferenceScreen(viewModel: ExecuLabViewModel) {
                   )
                 }
                 InputRole.IMAGE -> {
-                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                  FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Button(
                       onClick = {
                         pendingImageIndex = idx
@@ -330,11 +348,20 @@ fun InferenceScreen(viewModel: ExecuLabViewModel) {
                       Icon(Icons.Outlined.Image, contentDescription = "Pick image", modifier = Modifier.size(16.dp))
                       Text(" Select Image", style = MaterialTheme.typography.labelMedium)
                     }
+                    OutlinedButton(
+                      onClick = {
+                        pendingVideoIndex = idx
+                        videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                      },
+                      modifier = Modifier.testTag("std_video_picker_$idx"),
+                    ) {
+                      Icon(Icons.Outlined.Videocam, contentDescription = "Pick video", modifier = Modifier.size(16.dp))
+                      Text(" Video File", style = MaterialTheme.typography.labelMedium)
+                    }
                     Text(
-                      preparedBinarySpecs[idx]?.second ?: "No image picked (zero-filled fallback if run)",
+                      preparedBinarySpecs[idx]?.second ?: "No media picked (zero-filled fallback if run)",
                       style = MaterialTheme.typography.labelSmall,
                       color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      modifier = Modifier.weight(1f),
                     )
                   }
                 }
@@ -376,8 +403,54 @@ fun InferenceScreen(viewModel: ExecuLabViewModel) {
                       modifier = Modifier.weight(0.6f),
                     )
                   }
+                  FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                      onClick = {
+                        pendingImageIndex = idx
+                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                      },
+                    ) {
+                      Icon(Icons.Outlined.Image, contentDescription = "Vectorize image", modifier = Modifier.size(14.dp))
+                      Text(" Image", style = MaterialTheme.typography.labelSmall)
+                    }
+                    OutlinedButton(
+                      onClick = {
+                        pendingVideoIndex = idx
+                        videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                      },
+                    ) {
+                      Icon(Icons.Outlined.Videocam, contentDescription = "Vectorize video", modifier = Modifier.size(14.dp))
+                      Text(" Video", style = MaterialTheme.typography.labelSmall)
+                    }
+                  }
                 }
               }
+            }
+          }
+
+          if (selectedModel != null && inputSchemas.isNotEmpty()) {
+            val targetSchema = inputSchemas.first()
+            val streamDim = (targetSchema.shape.lastOrNull()?.toInt() ?: 16).coerceIn(4, 128)
+            FilterChip(
+              selected = liveSensorInferenceEnabled,
+              onClick = { liveSensorInferenceEnabled = !liveSensorInferenceEnabled },
+              leadingIcon = { Icon(Icons.Outlined.Sensors, contentDescription = "Live stream inference", modifier = Modifier.size(16.dp)) },
+              label = { Text(if (liveSensorInferenceEnabled) "Hide Live Audio/Camera Inference" else "Live Audio / CameraX Inference") },
+              modifier = Modifier.testTag("toggle_live_stream_inference_chip"),
+            )
+            if (liveSensorInferenceEnabled) {
+              LiveStreamCapturePanel(
+                featureDim = streamDim,
+                onFeatureFrame = { vec, _ ->
+                  val spec = RuntimeInputSpec(
+                    name = targetSchema.name,
+                    dtype = TensorDtype.FLOAT32,
+                    shape = listOf(1L, vec.size.toLong()),
+                    rawLittleEndianBytes = NpyCodec.floatsToBytes(vec),
+                  )
+                  viewModel.runDynamicInference(selectedModel.id, selectedMethod, selectedBackend, listOf(spec), warmupRun = true)
+                },
+              )
             }
           }
         }
@@ -621,7 +694,7 @@ fun InferenceScreen(viewModel: ExecuLabViewModel) {
           EmptyStudioState(
             icon = Icons.Outlined.Analytics,
             title = "Output Inspector Ready",
-            hint = "Provide inputs above and execute a .pte model to inspect predictions, Top-K probabilities, shapes, and backend verification.",
+            hint = "Provide inputs above and execute a Burn weights or bundle model to inspect predictions, Top-K probabilities, shapes, and backend verification.",
           )
         }
       } else {

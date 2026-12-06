@@ -110,7 +110,7 @@ fun CheckpointHistoryCard(
     )
     if (checkpoints.isEmpty()) {
       Text(
-        "No checkpoints saved yet. Checkpoints are stored separately from exported .pte deployment artifacts.",
+        "No checkpoints saved yet. Checkpoints are stored separately from exported weight artifacts.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
       )

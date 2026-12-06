@@ -129,7 +129,7 @@ fun HomeScreen(
             onClick = { onNavigate("python") },
           )
           StatusPill(
-            label = "ExecuTorch ${runtimeStatus.activeBackend}",
+            label = runtimeStatus.activeBackend,
             color = MaterialTheme.colorScheme.primary,
             onClick = { onNavigate("inference") },
           )
@@ -279,7 +279,7 @@ fun HomeScreen(
           )
         } else {
           Text(
-            "No training runs yet. Create a trainable MLP or Python NumPy model and train on any CSV dataset.",
+            "No training runs yet. Create a trainable Burn/Kotlin or Python NumPy model (text, tabular, audio, image, video).",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -521,7 +521,7 @@ fun HomeScreen(
     item {
       SectionHeader(
         title = "Live Event Stream",
-        subtitle = "Synchronized UI / Python / MCP / ExecuTorch audit log",
+        subtitle = "Synchronized UI / Python / MCP / Burn Compute audit log",
         icon = Icons.Outlined.Hub,
         trailing = {
           OutlinedButton(onClick = { viewModel.runNumpyDiagnostic() }, modifier = Modifier.testTag("run_numpy_diag_btn")) {

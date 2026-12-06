@@ -6,20 +6,15 @@ import com.example.execlab.core.common.EventType
 import com.example.execlab.core.common.IdGenerator
 import com.example.execlab.core.common.JobType
 import com.example.execlab.core.common.ModelFormat
-import com.example.execlab.core.common.TensorDtype
 import com.example.execlab.core.database.JobEntity
 import com.example.execlab.core.database.TensorEntity
 import com.example.execlab.core.events.ApplicationEventBus
 import com.example.execlab.core.jobmanager.JobService
 import com.example.execlab.data.repositories.AppStateRepository
-import com.example.execlab.executorch.runtime.ExecuTorchEngine
-import com.example.execlab.executorch.runtime.ExecuTorchExecutionReport
-import com.example.execlab.executorch.runtime.ExecuTorchInputSpec
-import com.example.execlab.executorch.runtime.ExecuTorchOutputNode
 import com.example.execlab.model.registry.ModelService
-import com.example.execlab.model.tensor.NpyCodec
 import com.example.execlab.model.tensor.TensorService
-import com.example.execlab.training.NativeTrainingEngine
+import com.example.execlab.runtime.ComputeRuntimeEngine
+import com.example.execlab.runtime.RuntimeInputSpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -30,10 +25,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.zip.ZipInputStream
 
 data class InferenceSession(
   val sessionId: String,
@@ -75,7 +68,7 @@ data class InferenceRunResult(
 
 class InferenceService(
   private val modelService: ModelService,
-  private val execuTorchEngine: ExecuTorchEngine,
+  private val runtimeEngine: ComputeRuntimeEngine,
   private val tensorService: TensorService,
   private val jobService: JobService,
   private val stateRepository: AppStateRepository,
@@ -97,23 +90,23 @@ class InferenceService(
     modelIdOrName: String,
     methodName: String = "forward",
     backend: BackendType = BackendType.AUTO,
-    inputs: List<ExecuTorchInputSpec>,
+    inputs: List<RuntimeInputSpec>,
     warmupRun: Boolean = false,
     sessionId: String? = null,
     source: EventSource = EventSource.UI,
   ): InferenceRunResult = withContext(Dispatchers.IO) {
     val model = modelService.getModel(modelIdOrName)
       ?: throw IllegalArgumentException("Model not found: $modelIdOrName")
-    val isPte = model.format == ModelFormat.EXECUTORCH_PTE.wireName
+    val isBurnWeights = model.format == ModelFormat.BURN_WEIGHTS.wireName
     val isBundle = model.format == ModelFormat.MODEL_BUNDLE.wireName
-    if (!isPte && !isBundle) {
+    if (!isBurnWeights && !isBundle) {
       throw IllegalStateException(
-        "Model '${model.name}' has format '${model.format}' and cannot execute directly. Export to .pte or Trained Bundle first."
+        "Model '${model.name}' has format '${model.format}' and cannot execute directly. Export to Burn weights JSON or Trained Bundle first."
       )
     }
 
     val effectiveBackend = if (backend == BackendType.AUTO) {
-      BackendType.entries.firstOrNull { it.wireName == model.selectedBackend } ?: BackendType.XNNPACK
+      BackendType.entries.firstOrNull { it.wireName == model.selectedBackend } ?: BackendType.AUTO
     } else {
       backend
     }
@@ -129,24 +122,14 @@ class InferenceService(
     )
 
     try {
-      val report = if (isPte) {
-        execuTorchEngine.execute(
-          modelId = model.id,
-          filePath = model.artifactPath,
-          methodName = methodName,
-          requestedBackend = effectiveBackend,
-          inputs = inputs,
-          warmupRun = warmupRun,
-        )
-      } else {
-        executeTrainedBundle(
-          modelId = model.id,
-          artifactPath = model.artifactPath,
-          methodName = methodName,
-          requestedBackend = effectiveBackend,
-          inputs = inputs,
-        )
-      }
+      val report = runtimeEngine.execute(
+        modelId = model.id,
+        filePath = model.artifactPath,
+        methodName = methodName,
+        requestedBackend = effectiveBackend,
+        inputs = inputs,
+        warmupRun = warmupRun,
+      )
 
       val prevOutputs = _lastResult.value?.takeIf { it.modelId == model.id && it.methodName == methodName }?.outputs
       val outputItems = report.outputs.map { node ->
@@ -195,7 +178,7 @@ class InferenceService(
       _lastResult.value = runResult
       _inferenceHistory.update { (listOf(runResult) + it).take(50) }
       stateRepository.updateRuntimeStatus {
-        it.copy(executorchReady = true, activeBackend = report.actualBackend)
+        it.copy(activeBackend = report.actualBackend)
       }
 
       if (sessionId != null) {
@@ -243,7 +226,7 @@ class InferenceService(
     modelId: String,
     methodName: String,
     backend: BackendType,
-    batchInputs: List<List<ExecuTorchInputSpec>>,
+    batchInputs: List<List<RuntimeInputSpec>>,
     source: EventSource,
   ): JobEntity {
     val model = modelService.getModel(modelId) ?: throw IllegalArgumentException("Model not found: $modelId")
@@ -279,7 +262,7 @@ class InferenceService(
     modelId: String,
     methodName: String,
     backend: BackendType,
-    inputsProvider: () -> List<ExecuTorchInputSpec>,
+    inputsProvider: () -> List<RuntimeInputSpec>,
     intervalMs: Long = 500L,
     maxSteps: Int = 50,
     source: EventSource = EventSource.UI,
@@ -350,77 +333,4 @@ class InferenceService(
   }
 
   fun inspectSession(sessionId: String): InferenceSession? = sessions[sessionId]
-
-  private fun executeTrainedBundle(
-    modelId: String,
-    artifactPath: String,
-    methodName: String,
-    requestedBackend: BackendType,
-    inputs: List<ExecuTorchInputSpec>,
-  ): ExecuTorchExecutionReport {
-    val file = File(artifactPath)
-    require(file.exists()) { "Exported model bundle not found on disk: $artifactPath" }
-    val lt0 = System.nanoTime()
-    var weightsJson: String? = null
-    ZipInputStream(file.inputStream()).use { zis ->
-      var entry = zis.nextEntry
-      while (entry != null) {
-        if (entry.name == "weights.json") {
-          weightsJson = zis.readBytes().toString(Charsets.UTF_8)
-          break
-        }
-        entry = zis.nextEntry
-      }
-    }
-    val ckpt = NativeTrainingEngine.decodeCheckpointJson(
-      weightsJson ?: throw IllegalStateException("Bundle '${file.name}' does not contain weights.json")
-    )
-    val loadMs = (System.nanoTime() - lt0) / 1_000_000.0
-
-    val firstInput = inputs.firstOrNull()
-    val inFloats = if (firstInput?.rawLittleEndianBytes != null) {
-      NpyCodec.bytesToFloats(firstInput.rawLittleEndianBytes, firstInput.dtype)
-    } else {
-      FloatArray(ckpt.inputDim) { 0.0f }
-    }
-    val inDoubles = DoubleArray(ckpt.inputDim) { idx -> inFloats.getOrElse(idx) { 0f }.toDouble() }
-
-    val t0 = System.nanoTime()
-    val outDoubles = NativeTrainingEngine.forwardSample(
-      layers = ckpt.layers,
-      input = inDoubles,
-      featureMeans = ckpt.featureMeans,
-      featureStds = ckpt.featureStds,
-    )
-    val execMs = (System.nanoTime() - t0) / 1_000_000.0
-
-    val outFloats = FloatArray(outDoubles.size) { i -> outDoubles[i].toFloat() }
-    val outBytes = NpyCodec.floatsToBytes(outFloats)
-    val node = ExecuTorchOutputNode(
-      index = 0,
-      kind = "tensor",
-      dtype = TensorDtype.FLOAT32,
-      shape = listOf(1L, outFloats.size.toLong()),
-      rawBytes = outBytes,
-      scalarValue = null,
-    )
-    return ExecuTorchExecutionReport(
-      modelId = modelId,
-      methodName = methodName,
-      requestedBackend = requestedBackend,
-      actualBackend = "ExecuLab Trained Runtime (Export Bundle)",
-      delegateInitialized = true,
-      cpuFallback = false,
-      loadTimeMs = loadMs,
-      warmupTimeMs = 0.0,
-      latencyMs = execMs,
-      peakPssMb = 0.0,
-      outputs = listOf(node),
-      runtimeLogs = listOf(
-        "Loaded trained checkpoint weights (${ckpt.layers.size} layers, epoch=${ckpt.epoch})",
-        "Executed forward pass on ${inDoubles.size}-dim input -> ${outFloats.size}-dim output",
-        "Note: Run included AOT export_pte.py script on a PyTorch host to lower to native ExecuTorch .pte",
-      ),
-    )
-  }
 }

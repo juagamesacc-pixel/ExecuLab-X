@@ -63,14 +63,14 @@ fun MoreScreen(
     MoreModuleItem(
       route = "training",
       title = "Model Training Lab",
-      subtitle = "Create architectures, train MLP/NumPy models, monitor loss, save checkpoints & export .pte",
+      subtitle = "Create variable architectures (MLP/Conv1D/Residual/LayerNorm), train with Burn/NumPy & export weights",
       icon = Icons.Outlined.ModelTraining,
       badge = "${trainingModels.size} models • ${trainingJobs.size} runs",
     ),
     MoreModuleItem(
       route = "inference",
       title = "Inference Workbench",
-      subtitle = "Schema-driven inputs (text, image, scalar, array, file), batch inference & Tensor Lab",
+      subtitle = "Schema-driven inputs (text, image, video, live audio/camera stream) & Tensor Lab",
       icon = Icons.Outlined.PlayCircle,
       badge = "${models.size} models",
     ),

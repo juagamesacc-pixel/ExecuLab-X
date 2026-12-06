@@ -94,9 +94,11 @@ fun TrainingScreen(
   var activeTab by remember { mutableStateOf("create") } // create | configure | monitor | export
 
   // ---- Model Creation State ----
-  var modelNameInput by remember { mutableStateOf("iris_mlp_v1") }
-  var frameworkChoice by remember { mutableStateOf("native_kotlin_mlp") } // native_kotlin_mlp | python_numpy_nn | python_custom_script
-  var archChoice by remember { mutableStateOf("mlp_classifier") } // mlp_classifier | mlp_regressor | linear_logistic | custom_python
+  var modelNameInput by remember { mutableStateOf("iris_burn_v1") }
+  var frameworkChoice by remember { mutableStateOf("burn_native") } // burn_native | native_kotlin_mlp | python_numpy_nn | python_custom_script
+  var archChoice by remember { mutableStateOf("mlp_classifier") } // mlp_classifier | conv1d_sequence | residual_mlp | text_classifier | mlp_regressor | linear_logistic | custom_python
+  var layerTypeChoice by remember { mutableStateOf("linear") } // linear | conv1d | layernorm | residual
+  var useLayerNorm by remember { mutableStateOf(false) }
   var inputDimStr by remember { mutableStateOf("4") }
   var outputDimStr by remember { mutableStateOf("3") }
   var hiddenLayersStr by remember { mutableStateOf("16, 8") }
@@ -104,7 +106,7 @@ fun TrainingScreen(
   var lossChoice by remember { mutableStateOf("cross_entropy") }
   var optimizerChoice by remember { mutableStateOf("adam") }
   var customPyCode by remember {
-    mutableStateOf(TrainingJsonCodec.defaultPythonTrainingScript("iris_mlp_v1", 4, 3))
+    mutableStateOf(TrainingJsonCodec.defaultPythonTrainingScript("iris_burn_v1", 4, 3))
   }
 
   // ---- Selection State ----
@@ -116,7 +118,7 @@ fun TrainingScreen(
   // ---- Training Config State ----
   val selectedFeatures = remember { mutableStateListOf<String>() }
   var selectedLabel by remember { mutableStateOf("") }
-  var enginePath by remember { mutableStateOf("native_kotlin") } // native_kotlin | python_numpy
+  var enginePath by remember { mutableStateOf("burn_native") } // burn_native | native_kotlin | python_numpy
   var trainRatioStr by remember { mutableStateOf("0.7") }
   var valRatioStr by remember { mutableStateOf("0.15") }
   var testRatioStr by remember { mutableStateOf("0.15") }
@@ -133,8 +135,8 @@ fun TrainingScreen(
   var exportInputName by remember { mutableStateOf("features") }
   var exportShapeStr by remember { mutableStateOf("1, 4") }
   var exportDtype by remember { mutableStateOf("float32") }
-  var exportBackend by remember { mutableStateOf("xnnpack") }
-  var remoteExporterUrl by remember { mutableStateOf("") }
+  var exportBackend by remember { mutableStateOf("auto") }
+  var exportFormat by remember { mutableStateOf("weights_json") } // weights_json | bundle
 
   LaunchedEffect(trainingModels) {
     if (selectedModelId == null && trainingModels.isNotEmpty()) {
@@ -185,7 +187,7 @@ fun TrainingScreen(
       StudioCard {
         SectionHeader(
           title = "Model Training Laboratory",
-          subtitle = "Create architectures • Train on device (Native / NumPy) • Checkpoints • Export .pte",
+          subtitle = "Variable architectures • Train on device (Burn Vulkan/Flex, Kotlin, NumPy) • Export Weights",
           icon = Icons.Outlined.ModelTraining,
         )
         Row(
@@ -231,7 +233,7 @@ fun TrainingScreen(
           StudioCard {
             SectionHeader(
               title = "New Trainable Model Project",
-              subtitle = "Architecture definitions & checkpoints stay separate from exported .pte artifacts",
+              subtitle = "Build variable neural layer architectures & export portable model weights",
               icon = Icons.Outlined.Add,
             )
             OutlinedTextField(
@@ -244,7 +246,8 @@ fun TrainingScreen(
             Text("Training Framework Pathway", style = MaterialTheme.typography.labelMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
               listOf(
-                "native_kotlin_mlp" to "Native Engine (Kotlin MLP)",
+                "burn_native" to "Rust Burn (Vulkan GPU / Flex)",
+                "native_kotlin_mlp" to "Native Kotlin / XNNPACK",
                 "python_numpy_nn" to "Python NumPy NN (Chaquopy)",
                 "python_custom_script" to "Custom Python Script",
               ).forEach { (id, lbl) ->
@@ -252,16 +255,23 @@ fun TrainingScreen(
                   selected = frameworkChoice == id,
                   onClick = {
                     frameworkChoice = id
-                    enginePath = if (id.startsWith("python")) "python_numpy" else "native_kotlin"
+                    enginePath = when {
+                      id.startsWith("python") -> "python_numpy"
+                      id == "burn_native" -> "burn_native"
+                      else -> "native_kotlin"
+                    }
                   },
                   label = { Text(lbl, style = MaterialTheme.typography.labelSmall) },
                 )
               }
             }
-            Text("Architecture Preset", style = MaterialTheme.typography.labelMedium)
+            Text("Architecture Preset & Neural Layers", style = MaterialTheme.typography.labelMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
               listOf(
                 "mlp_classifier" to "MLP Classifier",
+                "conv1d_sequence" to "Conv1D Sequence",
+                "residual_mlp" to "Residual + Norm MLP",
+                "text_classifier" to "Text Classifier",
                 "mlp_regressor" to "MLP Regressor",
                 "linear_logistic" to "Linear / Logistic",
                 "custom_python" to "Custom Python",
@@ -272,10 +282,38 @@ fun TrainingScreen(
                     archChoice = id
                     lossChoice = if (id == "mlp_regressor") "mse" else "cross_entropy"
                     if (id == "mlp_regressor") outputDimStr = "1"
+                    when (id) {
+                      "conv1d_sequence" -> layerTypeChoice = "conv1d"
+                      "residual_mlp" -> {
+                        layerTypeChoice = "residual"
+                        useLayerNorm = true
+                        hiddenLayersStr = "16, 16"
+                      }
+                      "text_classifier" -> {
+                        layerTypeChoice = "linear"
+                        useLayerNorm = true
+                        activationChoice = "gelu"
+                      }
+                      else -> layerTypeChoice = "linear"
+                    }
                   },
                   label = { Text(lbl, style = MaterialTheme.typography.labelSmall) },
                 )
               }
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              listOf("linear" to "Dense Linear", "conv1d" to "Conv1D", "layernorm" to "LayerNorm", "residual" to "Residual Block").forEach { (lt, lbl) ->
+                FilterChip(
+                  selected = layerTypeChoice == lt,
+                  onClick = { layerTypeChoice = lt },
+                  label = { Text(lbl, style = MaterialTheme.typography.labelSmall) },
+                )
+              }
+              FilterChip(
+                selected = useLayerNorm,
+                onClick = { useLayerNorm = !useLayerNorm },
+                label = { Text("LayerNorm", style = MaterialTheme.typography.labelSmall) },
+              )
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -302,9 +340,9 @@ fun TrainingScreen(
               )
             }
 
-            Text("Hidden Activation & Loss & Optimizer", style = MaterialTheme.typography.labelMedium)
+            Text("Hidden Activation, Loss & Optimizer", style = MaterialTheme.typography.labelMedium)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-              listOf("relu", "tanh", "sigmoid", "linear").forEach { act ->
+              listOf("relu", "gelu", "tanh", "sigmoid", "linear").forEach { act ->
                 FilterChip(
                   selected = activationChoice == act,
                   onClick = { activationChoice = act },
@@ -330,12 +368,20 @@ fun TrainingScreen(
             val inD = inputDimStr.toIntOrNull()?.coerceIn(1, 4096) ?: 4
             val outD = outputDimStr.toIntOrNull()?.coerceIn(1, 4096) ?: 3
             val hiddenList = hiddenLayersStr.split(',').mapNotNull { it.trim().toIntOrNull() }.filter { it > 0 }
-            val previewLayers = TrainingJsonCodec.buildDefaultLayers(archChoice, inD, outD, hiddenList, activationChoice)
+            val previewLayers = TrainingJsonCodec.buildDefaultLayers(
+              architectureType = archChoice,
+              inputDim = inD,
+              outputDim = outD,
+              hiddenUnits = hiddenList,
+              hiddenActivation = activationChoice,
+              layerType = layerTypeChoice,
+              useNorm = useLayerNorm,
+            )
             val paramCount = TrainingJsonCodec.countParameters(previewLayers)
             val estRamKb = (paramCount * 8L * 4L) / 1024L + 64L
 
             Text(
-              "Layers: ${previewLayers.joinToString(" → ") { "${it.inFeatures}x${it.outFeatures}(${it.activation})" }} • Params: $paramCount (~${estRamKb} KB training RAM)",
+              "Layers: ${previewLayers.joinToString(" → ") { "${it.layerType}:${it.inFeatures}x${it.outFeatures}(${it.activation})" }} • Params: $paramCount (~${estRamKb} KB RAM)",
               style = MaterialTheme.typography.labelSmall,
               color = if (paramCount > NativeTrainingEngine.MAX_RECOMMENDED_PARAMS_MOBILE) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
             )
@@ -464,7 +510,7 @@ fun TrainingScreen(
           StudioCard {
             SectionHeader(
               title = "1. Model & Execution Engine",
-              subtitle = "Native Kotlin Engine vs Python NumPy (Chaquopy) — PyTorch autograd not bundled",
+              subtitle = "Rust Burn (Vulkan WGPU / Flex) vs Native Kotlin vs Python NumPy",
               icon = Icons.Outlined.Tune,
             )
             if (trainingModels.isEmpty()) {
@@ -484,22 +530,28 @@ fun TrainingScreen(
               }
             }
             Text("Execution Pathway", style = MaterialTheme.typography.labelMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              FilterChip(
+                selected = enginePath == "burn_native",
+                onClick = { enginePath = "burn_native" },
+                label = { Text("Burn (${if (runtimeStatus.vulkanEnabled) "Vulkan if ON" else "XNNPACK/Flex"})") },
+                modifier = Modifier.testTag("engine_path_burn"),
+              )
               FilterChip(
                 selected = enginePath == "native_kotlin",
                 onClick = { enginePath = "native_kotlin" },
-                label = { Text("Path A: Native Kotlin Engine") },
+                label = { Text("Native Kotlin Engine") },
                 modifier = Modifier.testTag("engine_path_native"),
               )
               FilterChip(
                 selected = enginePath == "python_numpy",
                 onClick = { enginePath = "python_numpy" },
-                label = { Text("Path B: Python NumPy (${if (runtimeStatus.numpyAvailable) "Ready" else "Check"})") },
+                label = { Text("Python NumPy (${if (runtimeStatus.numpyAvailable) "Ready" else "Check"})") },
                 modifier = Modifier.testTag("engine_path_python"),
               )
             }
             Text(
-              "Honest Runtime Note: ExecuTorch handles deployment inference (.pte), not general training. Path A trains dense networks natively in Kotlin; Path B executes vectorized NumPy training in Chaquopy.",
+              "Global Acceleration State: ${if (runtimeStatus.vulkanEnabled) "Vulkan ON (Burn WGPU when supported)" else "Vulkan OFF -> XNNPACK CPU"}. Toggle anytime from the top-right sliding panel.",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -728,7 +780,7 @@ fun TrainingScreen(
                 color = MaterialTheme.colorScheme.primary,
               )
               Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (activeJob.status == JobStatus.RUNNING.name && activeJob.enginePath == "native_kotlin") {
+                if (activeJob.status == JobStatus.RUNNING.name && (activeJob.enginePath == "native_kotlin" || activeJob.enginePath == "burn_native")) {
                   OutlinedButton(onClick = { viewModel.pauseTrainingJob(activeJob.id) }) {
                     Icon(Icons.Outlined.Pause, contentDescription = "Pause", modifier = Modifier.size(14.dp))
                     Text(" Pause", style = MaterialTheme.typography.labelSmall)
@@ -830,14 +882,14 @@ fun TrainingScreen(
       }
 
       // ============================================================
-      // TAB 4: 10-STAGE EXPORT PIPELINE -> REGISTER -> INFERENCE
+      // TAB 4: WEIGHT FILE EXPORT -> REGISTER -> INFERENCE
       // ============================================================
       "export" -> {
         item {
           StudioCard {
             SectionHeader(
-              title = "Export Trained Model to ExecuTorch / Bundle",
-              subtitle = "Converts trained checkpoint -> deployment artifact -> registers in Model Library -> Inference",
+              title = "Export Trained Model Weights & Bundle",
+              subtitle = "Exports trained parameters to .weights.json or portable .zip bundle -> registers in Model Library",
               icon = Icons.Outlined.Upload,
             )
             if (activeModel == null) {
@@ -858,9 +910,18 @@ fun TrainingScreen(
                 OutlinedTextField(value = exportShapeStr, onValueChange = { exportShapeStr = it }, label = { Text("Shape") }, singleLine = true, modifier = Modifier.weight(1f))
                 OutlinedTextField(value = exportDtype, onValueChange = { exportDtype = it }, label = { Text("Dtype") }, singleLine = true, modifier = Modifier.weight(0.9f))
               }
-              Text("Backend Lowering Target:", style = MaterialTheme.typography.labelMedium)
+              Text("Export Format & Acceleration Preference:", style = MaterialTheme.typography.labelMedium)
               FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("xnnpack" to "XNNPACK CPU", "vulkan" to "Vulkan GPU", "cpu_ref" to "Portable CPU").forEach { (id, lbl) ->
+                listOf("weights_json" to "Burn Weights (.weights.json)", "bundle" to "Portable Bundle (.zip)").forEach { (fmt, lbl) ->
+                  FilterChip(
+                    selected = exportFormat == fmt,
+                    onClick = { exportFormat = fmt },
+                    label = { Text(lbl, style = MaterialTheme.typography.labelSmall) },
+                  )
+                }
+              }
+              FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("auto" to "Auto (Vulkan Switch)", "vulkan" to "Burn Vulkan GPU", "xnnpack" to "XNNPACK CPU", "cpu_ref" to "Portable CPU").forEach { (id, lbl) ->
                   FilterChip(
                     selected = exportBackend == id,
                     onClick = { exportBackend = id },
@@ -868,16 +929,8 @@ fun TrainingScreen(
                   )
                 }
               }
-              OutlinedTextField(
-                value = remoteExporterUrl,
-                onValueChange = { remoteExporterUrl = it },
-                label = { Text("Remote ExecuTorch Exporter URL (optional, leave blank for offline Bundle + AOT .pte script)") },
-                placeholder = { Text("http://192.168.1.50:8787/export_pte") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-              )
               Text(
-                "If URL is blank, ExecuLab verifies edge operator compatibility, generates a PyTorch torch.export + to_edge_transform_and_lower script (.py) in exports/, and registers a verified Trained Model Bundle executable immediately in the Inference Workbench (never falsely pretending a raw checkpoint is already a .pte).",
+                "Exports pure portable layer weights and Python/NumPy loader scripts directly into workspace exports/—zero external host lowering or .pte files required.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -893,7 +946,7 @@ fun TrainingScreen(
                       dtype = exportDtype.ifBlank { "float32" },
                       shape = shape,
                       targetBackend = exportBackend,
-                      remoteExporterUrl = remoteExporterUrl,
+                      exportFormat = exportFormat,
                     ),
                     registerInLibrary = true,
                   )
@@ -902,7 +955,7 @@ fun TrainingScreen(
                 modifier = Modifier.fillMaxWidth().testTag("export_trained_model_btn"),
               ) {
                 Icon(Icons.Outlined.Download, contentDescription = "Export model", modifier = Modifier.size(18.dp))
-                Text(if (isExporting) " Exporting..." else " Run 10-Stage Export & Register")
+                Text(if (isExporting) " Exporting..." else " Export Weights & Register Model")
               }
             }
           }
@@ -917,7 +970,7 @@ fun TrainingScreen(
                 icon = Icons.Outlined.CheckCircle,
               )
               Text(
-                "Artifact: ${res.artifactPath}\nHost AOT Script: ${res.hostAotScriptPath}",
+                "Artifact: ${res.artifactPath}\nPython Loader: ${res.hostAotScriptPath}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )

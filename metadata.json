@@ -1,6 +1,6 @@
 {
   "name": "ExecuLab X",
-  "description": "Universal Android AI laboratory combining ExecuTorch, embedded Chaquopy Python with NumPy, hardware diagnostics, and a live MCP control plane.",
+  "description": "Universal arm64-v8a Android AI laboratory combining Rust Burn (Vulkan GPU / Flex CPU) with XNNPACK, embedded Chaquopy Python with NumPy, multimodal datasets/streams, and a Cloudflare-tunneled MCP control plane.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

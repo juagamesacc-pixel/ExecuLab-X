@@ -54,8 +54,10 @@ enum class EventType {
   CHECKPOINT_SAVED,
   TRAINING_EVALUATED,
   MODEL_EXPORTED,
+  VULKAN_SETTING_CHANGED,
   MCP_SERVER_STATUS_CHANGED,
   MCP_REQUEST_RECEIVED,
+  TUNNEL_STATUS_CHANGED,
   SECURITY_APPROVAL_REQUIRED,
   SECURITY_POLICY_UPDATED,
 }
@@ -83,25 +85,25 @@ enum class JobStatus {
 }
 
 enum class BackendType(val wireName: String, val displayName: String) {
-  AUTO("auto", "Auto (XNNPACK / Compatible)"),
-  XNNPACK("xnnpack", "XNNPACK CPU"),
-  VULKAN("vulkan", "Vulkan GPU"),
-  QNN("qnn", "Qualcomm AI Engine (QNN)"),
-  MEDIATEK("mediatek", "MediaTek NeuroPilot"),
+  AUTO("auto", "Auto (Vulkan if ON -> XNNPACK)"),
+  VULKAN("vulkan", "Burn Vulkan GPU (WGPU)"),
+  XNNPACK("xnnpack", "XNNPACK / Burn CPU"),
   CPU_REFERENCE("cpu_ref", "Portable CPU Fallback"),
 }
 
 enum class ModelFormat(val wireName: String, val displayName: String, val directlyExecutable: Boolean) {
-  EXECUTORCH_PTE("pte", "ExecuTorch (.pte)", true),
-  PYTORCH_SOURCE("pytorch_source", "PyTorch Source (.py/.pt)", false),
-  MODEL_BUNDLE("bundle", "ExecuLab Model Bundle (.zip)", true),
-  TOKENIZER_METADATA("metadata", "Tokenizer / Metadata", false),
-  EXPERIMENTAL_BINARY("experimental", "Experimental / Unverified Binary", false),
+  BURN_WEIGHTS("weights_json", "Burn Weights (.json)", true),
+  MODEL_BUNDLE("bundle", "ExecuLab Weight Bundle (.zip)", true),
+  PYTORCH_SOURCE("pytorch_source", "Python / Weight Source (.py/.pt)", false),
+  NPY_WEIGHTS("npy", "NumPy Tensor/Weights (.npy)", false),
+  TOKENIZER_METADATA("metadata", "Tokenizer / Vocab / Metadata", false),
+  EXPERIMENTAL_BINARY("experimental", "Binary Weights / Custom (.bin/.safetensors)", false),
 }
 
 enum class ModelValidationStatus {
   UNVERIFIED,
-  VALID_EXECUTORCH_PTE,
+  VALID_BURN_ARTIFACT,
+  VALID_BUNDLE,
   INVALID_HEADER,
   UNSUPPORTED_FORMAT,
   CORRUPTED,

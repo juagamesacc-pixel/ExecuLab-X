@@ -81,7 +81,9 @@ fun ModelsScreen(
   var renameTargetId by remember { mutableStateOf<String?>(null) }
   var schemaTargetModel by remember { mutableStateOf<ModelEntity?>(null) }
 
-  val workspacePteFiles = files.filter { !it.isDirectory && (it.name.endsWith(".pte") || it.name.endsWith(".pt")) }
+  val workspaceModelFiles = files.filter {
+    !it.isDirectory && (it.name.endsWith(".weights.json") || it.name.endsWith(".json") || it.name.endsWith(".zip") || it.name.endsWith(".npy"))
+  }
 
   LazyColumn(
     modifier = Modifier
@@ -94,7 +96,7 @@ fun ModelsScreen(
       StudioCard {
         SectionHeader(
           title = "Model Registry & Schema Studio",
-          subtitle = "Import ExecuTorch .pte models, inspect I/O metadata, configure roles & benchmark",
+          subtitle = "Import Burn model weights (.weights.json) or bundles (.zip), configure schemas & benchmark",
           icon = Icons.Outlined.Science,
           trailing = {
             Button(
@@ -106,10 +108,10 @@ fun ModelsScreen(
             }
           },
         )
-        if (workspacePteFiles.isNotEmpty()) {
+        if (workspaceModelFiles.isNotEmpty()) {
           Text("Workspace Model Candidates:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
           FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            workspacePteFiles.forEach { f ->
+            workspaceModelFiles.forEach { f ->
               OutlinedButton(onClick = { viewModel.importWorkspaceArtifactAsModel(f.relativePath) }) {
                 Text("+ Register ${f.name}", style = MaterialTheme.typography.labelMedium)
               }
@@ -124,13 +126,13 @@ fun ModelsScreen(
         EmptyStudioState(
           icon = Icons.Outlined.Memory,
           title = "No Models Registered",
-          hint = "Import an ExecuTorch .pte artifact via Storage Access Framework or register one from the active workspace.",
+          hint = "Train & export a Burn model in Training Lab or import a .weights.json / .zip bundle from your device or workspace.",
         )
       }
     }
 
     items(models, key = { it.id }) { m ->
-      val isPte = m.format == ModelFormat.EXECUTORCH_PTE.wireName
+      val isRunnable = m.format == ModelFormat.BURN_WEIGHTS.wireName || m.format == ModelFormat.MODEL_BUNDLE.wireName
       val isLoaded = m.loadStatus == "LOADED"
       val meta = remember(m.exportMetadataJson) { ModelSchemaCodec.parseExportMeta(m.exportMetadataJson) }
       val inputs = remember(m.inputSchemasJson) { ModelSchemaCodec.parseInputSchemas(m.inputSchemasJson) }
@@ -222,7 +224,7 @@ fun ModelsScreen(
             Icon(Icons.Outlined.Schema, contentDescription = "Configure schema", modifier = Modifier.size(15.dp))
             Text(" Schema", style = MaterialTheme.typography.labelMedium)
           }
-          if (isPte) {
+          if (isRunnable) {
             Button(
               onClick = { if (isLoaded) viewModel.unloadModel(m.id) else viewModel.loadModel(m.id) },
             ) {

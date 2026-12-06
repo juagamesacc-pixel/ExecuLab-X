@@ -87,6 +87,9 @@ import com.example.execlab.feature.workspace.ExecuLabViewModel
 import com.example.execlab.feature.workspace.StatusPill
 import com.example.execlab.feature.workspace.SyncBanner
 import com.example.execlab.feature.workspace.WorkspaceScreen
+import com.example.execlab.runtime.VulkanSlidingPanel
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 
 data class ExecuLabNavDestination(
   val route: String,
@@ -132,6 +135,9 @@ fun ExecuLabApp(viewModel: ExecuLabViewModel = viewModel()) {
   val activeOperation by viewModel.activeOperation.collectAsStateWithLifecycle()
   val mcpState by viewModel.mcpServerState.collectAsStateWithLifecycle()
   val runtimeStatus by viewModel.runtimeStatus.collectAsStateWithLifecycle()
+  val vulkanEnabled by viewModel.vulkanEnabled.collectAsStateWithLifecycle()
+  val hardwareProfile by viewModel.hardwareProfile.collectAsStateWithLifecycle()
+  var showVulkanPanel by remember { mutableStateOf(false) }
 
   val activeProject = projects.firstOrNull { it.id == activeProjectId }
 
@@ -258,6 +264,12 @@ fun ExecuLabApp(viewModel: ExecuLabViewModel = viewModel()) {
               }
               Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 StatusPill(
+                  label = if (vulkanEnabled) "VK ON" else "XNNPACK",
+                  color = if (vulkanEnabled) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+                  onClick = { showVulkanPanel = true },
+                  modifier = Modifier.testTag("vulkan_panel_toggle"),
+                )
+                StatusPill(
                   label = "Train",
                   color = MaterialTheme.colorScheme.primary,
                   onClick = { navigateTo("training") },
@@ -344,5 +356,15 @@ fun ExecuLabApp(viewModel: ExecuLabViewModel = viewModel()) {
         }
       }
     }
+
+    VulkanSlidingPanel(
+      visible = showVulkanPanel,
+      vulkanEnabled = vulkanEnabled,
+      runtimeStatus = runtimeStatus,
+      hardwareProfile = hardwareProfile,
+      onToggleVulkan = { viewModel.setVulkanEnabled(it) },
+      onReprobe = { viewModel.reprobeComputeRuntime() },
+      onDismiss = { showVulkanPanel = false },
+    )
   }
 }

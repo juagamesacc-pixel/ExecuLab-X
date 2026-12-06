@@ -77,8 +77,15 @@ fun SettingsScreen(viewModel: ExecuLabViewModel) {
           checked = policy.secretRedactionEnabled,
           onChange = { v -> viewModel.updateSecurityPolicy { it.copy(secretRedactionEnabled = v) } },
         )
+        PolicyToggle(
+          title = "Enable Bearer Authentication",
+          subtitle = "Require Bearer token for Cloudflare tunnel and remote LAN MCP clients (turn off for open access)",
+          checked = policy.authEnabled,
+          onChange = { v -> viewModel.updateSecurityPolicy { it.copy(authEnabled = v) } },
+          switchTestTag = "settings_auth_toggle_switch",
+        )
         Text(
-          "MCP Bearer Token: ${policy.authToken.take(10)}••••••••",
+          "MCP Bearer Token (${if (policy.authEnabled) "Active" else "Bypassed"}): ${policy.authToken.take(10)}••••••••",
           style = TextStyle(fontFamily = MonoFontFamily, fontSize = 11.sp, color = MaterialTheme.colorScheme.primary),
         )
         OutlinedButton(onClick = { viewModel.rotateMcpToken() }) {
@@ -122,8 +129,9 @@ fun SettingsScreen(viewModel: ExecuLabViewModel) {
         SectionHeader(title = "Architecture & Compatibility Notes")
         Text(
           "• Single Source of Truth: UI, Python SDK (`execlab`), and MCP server invoke identical Kotlin services.\n" +
-            "• Embedded Python: Chaquopy 17.2.0 (CPython 3.11, 64-bit arm64-v8a / x86_64) + NumPy native wheel.\n" +
-            "• Inference Engine: Official ExecuTorch Android Vulkan AAR 1.1.0 (`Module`, `EValue`, `Tensor`).\n" +
+            "• Embedded Python: Chaquopy 17.2.0 (CPython 3.11, 64-bit arm64-v8a only) + NumPy native wheel.\n" +
+            "• Compute & Training Engine: Rust Burn 0.22 (Vulkan WGPU GPU / Flex CPU) + XNNPACK CPU fallback via global Vulkan sliding drawer.\n" +
+            "• Remote Tunneling: Bundled Cloudflare `trycloudflare` binary exposes MCP over HTTPS with enforced Bearer token authentication.\n" +
             "• Security Note: Embedded Python shares the app UID; untrusted code should require user approval.",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -139,6 +147,7 @@ private fun PolicyToggle(
   subtitle: String,
   checked: Boolean,
   onChange: (Boolean) -> Unit,
+  switchTestTag: String? = null,
 ) {
   Row(
     modifier = Modifier.fillMaxWidth(),
@@ -149,7 +158,11 @@ private fun PolicyToggle(
       Text(title, style = MaterialTheme.typography.titleSmall)
       Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    Switch(checked = checked, onCheckedChange = onChange)
+    Switch(
+      checked = checked,
+      onCheckedChange = onChange,
+      modifier = if (switchTestTag != null) Modifier.testTag(switchTestTag) else Modifier,
+    )
   }
 }
 

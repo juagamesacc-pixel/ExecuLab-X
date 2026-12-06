@@ -32,6 +32,7 @@ data class SecurityPolicy(
   val mcpPort: Int = 8765,
   val localhostOnly: Boolean = true,
   val remoteAccessEnabled: Boolean = false,
+  val authEnabled: Boolean = true,
   val authToken: String = "",
   val mcpPythonEnabled: Boolean = true,
   val mcpModelEnabled: Boolean = true,
@@ -85,6 +86,7 @@ class SecurityService(
       mcpPort = prefs[KEY_MCP_PORT] ?: 8765,
       localhostOnly = prefs[KEY_LOCALHOST_ONLY] ?: true,
       remoteAccessEnabled = prefs[KEY_REMOTE_ACCESS] ?: false,
+      authEnabled = prefs[KEY_AUTH_ENABLED] ?: true,
       authToken = savedToken,
       mcpPythonEnabled = prefs[KEY_MCP_PYTHON] ?: true,
       mcpModelEnabled = prefs[KEY_MCP_MODEL] ?: true,
@@ -107,6 +109,7 @@ class SecurityService(
       prefs[KEY_MCP_PORT] = updated.mcpPort
       prefs[KEY_LOCALHOST_ONLY] = updated.localhostOnly
       prefs[KEY_REMOTE_ACCESS] = updated.remoteAccessEnabled
+      prefs[KEY_AUTH_ENABLED] = updated.authEnabled
       prefs[KEY_AUTH_TOKEN] = updated.authToken
       prefs[KEY_MCP_PYTHON] = updated.mcpPythonEnabled
       prefs[KEY_MCP_MODEL] = updated.mcpModelEnabled
@@ -121,8 +124,9 @@ class SecurityService(
     eventBus.emit(
       type = EventType.SECURITY_POLICY_UPDATED,
       source = source,
-      summary = "Security policy updated (localhostOnly=${updated.localhostOnly})",
+      summary = "Security policy updated (auth=${updated.authEnabled}, localhostOnly=${updated.localhostOnly})",
       payload = mapOf(
+        "authEnabled" to updated.authEnabled.toString(),
         "localhostOnly" to updated.localhostOnly.toString(),
         "mcpPython" to updated.mcpPythonEnabled.toString(),
         "requireApproval" to updated.requireApprovalForMcpPython.toString(),
@@ -197,6 +201,7 @@ class SecurityService(
     private val KEY_MCP_PORT = intPreferencesKey("mcp_port")
     private val KEY_LOCALHOST_ONLY = booleanPreferencesKey("localhost_only")
     private val KEY_REMOTE_ACCESS = booleanPreferencesKey("remote_access")
+    private val KEY_AUTH_ENABLED = booleanPreferencesKey("auth_enabled")
     private val KEY_AUTH_TOKEN = stringPreferencesKey("auth_token")
     private val KEY_MCP_PYTHON = booleanPreferencesKey("mcp_python")
     private val KEY_MCP_MODEL = booleanPreferencesKey("mcp_model")

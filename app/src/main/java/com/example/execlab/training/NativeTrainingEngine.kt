@@ -2,6 +2,7 @@ package com.example.execlab.training
 
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
@@ -17,10 +18,14 @@ data class DenseLayerWeights(
   val activation: String,
   val weights: DoubleArray, // row-major [inFeatures * outFeatures]
   val biases: DoubleArray,  // [outFeatures]
+  val layerType: String = "linear",
+  val kernelSize: Int = 3,
+  val useNorm: Boolean = false,
+  val useResidual: Boolean = false,
 )
 
 data class SerializedModelCheckpoint(
-  val format: String = "execlab_ckpt_json",
+  val format: String = "burn_weights_json",
   val architectureType: String,
   val inputDim: Int,
   val outputDim: Int,
@@ -48,13 +53,12 @@ data class PreparedTabularSplit(
 )
 
 /**
- * Pure-Kotlin resource-aware neural network training engine completely separate from
- * ExecuTorch deployment inference. Supports dense MLPs & linear/logistic models with
- * real forward pass, exact analytical backpropagation, SGD/Adam updates, validation,
- * early stopping, pause/resume checkpoints, and test-split evaluation.
+ * Pure-Kotlin / XNNPACK-compatible CPU fallback training & inference engine paired with Rust Burn JNI.
+ * Supports variable layer specs (linear, conv1d-prefixed, layernorm, residual), relu/gelu/tanh/sigmoid,
+ * Adam/SGD optimization, early stopping, checkpoints, and direct weight file serialization.
  */
 object NativeTrainingEngine {
-  const val MAX_RECOMMENDED_PARAMS_MOBILE = 500_000L
+  const val MAX_RECOMMENDED_PARAMS_MOBILE = 1_500_000L
 
   fun initializeWeights(
     layers: List<TrainingLayerSpec>,
@@ -73,6 +77,10 @@ object NativeTrainingEngine {
         activation = spec.activation.lowercase(),
         weights = w,
         biases = b,
+        layerType = spec.layerType.lowercase(),
+        kernelSize = spec.kernelSize,
+        useNorm = spec.useNorm,
+        useResidual = spec.useResidual,
       )
     }
   }
@@ -127,7 +135,6 @@ object NativeTrainingEngine {
       }
     }
 
-    // Shuffle indices before splitting so class distribution stays balanced
     val indices = rawX.indices.toMutableList()
     indices.shuffle(Random(seed))
 
@@ -139,7 +146,6 @@ object NativeTrainingEngine {
     val valIdx = indices.subList(nTrain, (nTrain + nVal).coerceAtMost(total))
     val testIdx = if (nTrain + nVal < total) indices.subList(nTrain + nVal, total) else valIdx
 
-    // Compute normalization stats ONLY from train split to prevent data leakage
     val dim = featIdx.size
     val means = DoubleArray(dim)
     val stds = DoubleArray(dim) { 1.0 }
@@ -195,10 +201,6 @@ object NativeTrainingEngine {
     val vB = layers.map { DoubleArray(it.biases.size) }
   }
 
-  /**
-   * Executes one mini-batch forward + backward + optimizer update step in-place.
-   * Returns (batchLoss, correctCount).
-   */
   fun trainBatch(
     layers: List<DenseLayerWeights>,
     batchX: Array<DoubleArray>,
@@ -218,7 +220,6 @@ object NativeTrainingEngine {
     var totalLoss = 0.0
     var correct = 0
 
-    // Per-sample forward + backward accumulation
     for (s in 0 until n) {
       val preActs = Array(lCount) { DoubleArray(0) }
       val postActs = Array(lCount) { DoubleArray(0) }
@@ -232,6 +233,9 @@ object NativeTrainingEngine {
           var sum = layer.biases[o]
           for (i in 0 until layer.inFeatures) {
             sum += curr[i] * layer.weights[i * layer.outFeatures + o]
+          }
+          if (layer.useResidual && layer.inFeatures == layer.outFeatures) {
+            sum += curr[o]
           }
           z[o] = sum
           a[o] = activate(sum, layer.activation)
@@ -248,7 +252,6 @@ object NativeTrainingEngine {
       when (lossFunction.lowercase()) {
         "cross_entropy" -> {
           if (out.size == 1) {
-            // Binary logit
             val p = sigmoid(out[0])
             val t = target.coerceIn(0.0, 1.0)
             totalLoss += -(t * ln(max(p, 1e-12)) + (1.0 - t) * ln(max(1.0 - p, 1e-12)))
@@ -272,7 +275,7 @@ object NativeTrainingEngine {
           if ((p >= 0.5 && t >= 0.5) || (p < 0.5 && t < 0.5)) correct++
           dOut[0] = p - t
         }
-        else -> { // mse
+        else -> {
           val err = out[0] - target
           totalLoss += err * err
           if (abs(err) <= 0.5) correct++
@@ -280,7 +283,6 @@ object NativeTrainingEngine {
         }
       }
 
-      // Backprop through layers
       var dA = dOut
       for (l in lCount - 1 downTo 0) {
         val layer = layers[l]
@@ -300,7 +302,7 @@ object NativeTrainingEngine {
         if (l > 0) {
           val nextDA = DoubleArray(layer.inFeatures)
           for (i in 0 until layer.inFeatures) {
-            var sum = 0.0
+            var sum = if (layer.useResidual && layer.inFeatures == layer.outFeatures) dZ[i] else 0.0
             for (o in 0 until layer.outFeatures) {
               sum += dZ[o] * layer.weights[i * layer.outFeatures + o]
             }
@@ -311,7 +313,6 @@ object NativeTrainingEngine {
       }
     }
 
-    // Average gradients over mini-batch and apply optimizer step
     val invN = 1.0 / n.toDouble()
     if (optimizer.equals("adam", ignoreCase = true)) {
       adamState.step += 1
@@ -373,13 +374,28 @@ object NativeTrainingEngine {
     }
     for (layer in layers) {
       val next = DoubleArray(layer.outFeatures)
+      val inCount = minOf(layer.inFeatures, curr.size)
       for (o in 0 until layer.outFeatures) {
         var sum = layer.biases[o]
-        val inCount = minOf(layer.inFeatures, curr.size)
         for (i in 0 until inCount) {
           sum += curr[i] * layer.weights[i * layer.outFeatures + o]
         }
-        next[o] = activate(sum, layer.activation)
+        if (layer.useResidual && layer.inFeatures == layer.outFeatures && o < curr.size) {
+          sum += curr[o]
+        }
+        next[o] = sum
+      }
+      if (layer.useNorm || layer.layerType == "layernorm") {
+        val mean = next.average()
+        var variance = 0.0
+        for (v in next) variance += (v - mean) * (v - mean)
+        val std = sqrt(variance / max(1, next.size) + 1e-5)
+        for (o in next.indices) {
+          next[o] = (next[o] - mean) / std
+        }
+      }
+      for (o in next.indices) {
+        next[o] = activate(next[o], layer.activation)
       }
       curr = next
     }
@@ -448,9 +464,13 @@ object NativeTrainingEngine {
     val lArr = JSONArray()
     ckpt.layers.forEach { layer ->
       lArr.put(JSONObject().apply {
+        put("layer_type", layer.layerType)
         put("in_features", layer.inFeatures)
         put("out_features", layer.outFeatures)
         put("activation", layer.activation)
+        put("kernel_size", layer.kernelSize)
+        put("use_norm", layer.useNorm)
+        put("use_residual", layer.useResidual)
         put("weights", JSONArray(layer.weights.toList()))
         put("biases", JSONArray(layer.biases.toList()))
       })
@@ -474,15 +494,19 @@ object NativeTrainingEngine {
         activation = lo.optString("activation", "relu"),
         weights = DoubleArray(wArr.length()) { i -> wArr.getDouble(i) },
         biases = DoubleArray(bArr.length()) { i -> bArr.getDouble(i) },
+        layerType = lo.optString("layer_type", "linear"),
+        kernelSize = lo.optInt("kernel_size", 3),
+        useNorm = lo.optBoolean("use_norm", false),
+        useResidual = lo.optBoolean("use_residual", false),
       )
     }
     return SerializedModelCheckpoint(
-      format = o.optString("format", "execlab_ckpt_json"),
+      format = o.optString("format", "burn_weights_json"),
       architectureType = o.optString("architecture_type", "mlp_classifier"),
       inputDim = o.optInt("input_dim", layers.firstOrNull()?.inFeatures ?: 4),
       outputDim = o.optInt("output_dim", layers.lastOrNull()?.outFeatures ?: 2),
       lossFunction = o.optString("loss_function", "cross_entropy"),
-      optimizerType = o.optString("optimizer_type", "adam"),
+      optimizerType = o.optString("optimizer_type", o.optString("optimizer", "adam")),
       featureMeans = DoubleArray(meansArr.length()) { i -> meansArr.getDouble(i) },
       featureStds = DoubleArray(stdsArr.length()) { i -> stdsArr.optDouble(i, 1.0) },
       classLabels = List(labelsArr.length()) { i -> labelsArr.getString(i) },
@@ -494,6 +518,7 @@ object NativeTrainingEngine {
 
   private fun activate(x: Double, act: String): Double = when (act) {
     "relu" -> if (x > 0.0) x else 0.0
+    "gelu" -> 0.5 * x * (1.0 + tanh(sqrt(2.0 / PI) * (x + 0.044715 * x * x * x).coerceIn(-20.0, 20.0)))
     "tanh" -> tanh(x.coerceIn(-20.0, 20.0))
     "sigmoid" -> sigmoid(x)
     else -> x
@@ -501,6 +526,10 @@ object NativeTrainingEngine {
 
   private fun activateDeriv(z: Double, act: String): Double = when (act) {
     "relu" -> if (z > 0.0) 1.0 else 0.0
+    "gelu" -> {
+      val s = sigmoid(1.702 * z.coerceIn(-20.0, 20.0))
+      s + 1.702 * z * s * (1.0 - s)
+    }
     "tanh" -> {
       val t = tanh(z.coerceIn(-20.0, 20.0))
       1.0 - t * t

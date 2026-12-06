@@ -2,13 +2,13 @@ package com.example.execlab.mcp.tools
 
 import com.example.execlab.core.common.BackendType
 import com.example.execlab.core.common.EventSource
+import com.example.execlab.core.common.ModelFormat
 import com.example.execlab.core.common.TensorDtype
 import com.example.execlab.core.filesystem.FilesystemService
 import com.example.execlab.core.jobmanager.JobService
 import com.example.execlab.core.permissions.SecurityService
 import com.example.execlab.data.repositories.AppStateRepository
 import com.example.execlab.executorch.hardware.HardwareService
-import com.example.execlab.executorch.runtime.ExecuTorchInputSpec
 import com.example.execlab.feature.datasets.DatasetService
 import com.example.execlab.feature.experiments.ExperimentService
 import com.example.execlab.mcp.registry.McpToolDefinition
@@ -19,6 +19,7 @@ import com.example.execlab.model.inference.InferenceService
 import com.example.execlab.model.registry.ModelService
 import com.example.execlab.model.tensor.NpyCodec
 import com.example.execlab.model.tensor.TensorService
+import com.example.execlab.runtime.RuntimeInputSpec
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -46,7 +47,7 @@ class McpModelAndLabTools(
     McpToolDefinition(
       name = "model.import",
       category = "model",
-      description = "Import a model artifact (.pte, .pt, .py, bundle) into the central registry.",
+      description = "Import a model artifact (.weights.json, .zip bundle, .npy, .py, .pt) into the central registry.",
       inputSchema = jsonSchema(mapOf("project_id" to prop("string", "Project ID"), "path" to prop("string", "Workspace relative or absolute path"), "name" to prop("string", "Display name"), "description" to prop("string", "Description")), required = listOf("path")),
     ) { args ->
       val pid = resolveProjectId(args)
@@ -101,7 +102,7 @@ class McpModelAndLabTools(
     McpToolDefinition(
       name = "model.load",
       category = "model",
-      description = "Load an ExecuTorch .pte model into memory.",
+      description = "Load a Burn weights model or portable bundle into memory.",
       inputSchema = jsonSchema(mapOf("model_id" to prop("string", "Model ID")), required = listOf("model_id")),
     ) { args ->
       modelJson(modelService.loadModel(args.getString("model_id"), EventSource.MCP))
@@ -157,7 +158,7 @@ class McpModelAndLabTools(
     McpToolDefinition(
       name = "inference.run",
       category = "inference",
-      description = "Run ExecuTorch inference with structured tensor or scalar inputs.",
+      description = "Run Burn Vulkan/Flex/XNNPACK inference with structured tensor or scalar inputs.",
       inputSchema = jsonSchema(
         mapOf(
           "model_id" to prop("string", "Model ID or name"),
@@ -240,7 +241,7 @@ class McpModelAndLabTools(
         preview.rows.map { row ->
           val floats = row.mapNotNull { it.toFloatOrNull() }.ifEmpty { listOf(0.0f) }
           listOf(
-            ExecuTorchInputSpec(
+            RuntimeInputSpec(
               name = "input_0",
               dtype = TensorDtype.FLOAT32,
               shape = listOf(1L, floats.size.toLong()),
@@ -616,7 +617,7 @@ class McpModelAndLabTools(
     McpToolDefinition(
       name = "hardware.get_runtime_info",
       category = "hardware",
-      description = "Get consolidated hardware, Python/NumPy, ExecuTorch, and active backend runtime info.",
+      description = "Get consolidated hardware, Python/NumPy, Rust Burn (WGPU Vulkan / Flex), and active backend runtime info.",
       inputSchema = jsonSchema(emptyMap()),
     ) {
       val hw = hardwareService.hardwareProfile.value ?: hardwareService.inspectHardware(EventSource.MCP)
@@ -635,14 +636,18 @@ class McpModelAndLabTools(
         put("python_version", rt.pythonVersion)
         put("numpy_available", rt.numpyAvailable)
         put("numpy_version", rt.numpyVersion)
-        put("executorch_ready", rt.executorchReady)
+        put("burn_native_loaded", rt.burnNativeLoaded)
+        put("burn_version", rt.burnVersion)
+        put("vulkan_enabled", rt.vulkanEnabled)
+        put("vulkan_hardware_supported", rt.vulkanHardwareSupported)
+        put("vulkan_wgpu_ready", rt.vulkanWgpuReady)
         put("active_backend", rt.activeBackend)
       }
     },
     McpToolDefinition(
       name = "hardware.compatibility",
       category = "hardware",
-      description = "Return the verified ExecuTorch/Chaquopy/NumPy compatibility matrix.",
+      description = "Return the verified Rust Burn / XNNPACK / Chaquopy arm64-v8a compatibility matrix.",
       inputSchema = jsonSchema(emptyMap()),
     ) {
       val hw = hardwareService.hardwareProfile.value ?: hardwareService.inspectHardware(EventSource.MCP)
@@ -662,13 +667,13 @@ class McpModelAndLabTools(
     McpToolDefinition(
       name = "hardware.benchmark",
       category = "hardware",
-      description = "Run a latency/throughput benchmark on an ExecuTorch model.",
+      description = "Run a latency/throughput benchmark on a Burn weights or bundle model.",
       inputSchema = jsonSchema(mapOf("model_id" to prop("string", "Model ID"), "method" to prop("string", "Method"), "backend" to prop("string", "Backend"), "warmup_runs" to prop("integer", "Warmup runs"), "measured_runs" to prop("integer", "Measured runs"), "inputs" to prop("array", "Input specs")), required = listOf("model_id")),
     ) { args ->
       val specs = parseInputSpecs(args.optJSONArray("inputs")).ifEmpty {
-        listOf(ExecuTorchInputSpec("input_0", TensorDtype.FLOAT32, listOf(1, 4), rawLittleEndianBytes = NpyCodec.floatsToBytes(floatArrayOf(0.1f, 0.2f, 0.3f, 0.4f))))
+        listOf(RuntimeInputSpec("input_0", TensorDtype.FLOAT32, listOf(1, 4), rawLittleEndianBytes = NpyCodec.floatsToBytes(floatArrayOf(0.1f, 0.2f, 0.3f, 0.4f))))
       }
-      val backend = BackendType.entries.firstOrNull { it.wireName.equals(args.optString("backend", "xnnpack"), true) } ?: BackendType.XNNPACK
+      val backend = BackendType.entries.firstOrNull { it.wireName.equals(args.optString("backend", "auto"), true) } ?: BackendType.AUTO
       val bmk = benchmarkService.runBenchmark(args.getString("model_id"), args.optString("method", "forward"), backend, specs, args.optInt("warmup_runs", 3), args.optInt("measured_runs", 15), EventSource.MCP)
       JSONObject().put("id", bmk.id).put("actual_backend", bmk.actualBackend).put("median_ms", bmk.medianLatencyMs).put("p90_ms", bmk.p90LatencyMs).put("p95_ms", bmk.p95LatencyMs).put("throughput_ips", bmk.throughputPerSec).put("fallback", bmk.fallbackOccurred)
     },
@@ -748,18 +753,19 @@ class McpModelAndLabTools(
       var latencyMs = 0.0
       if (modelId != null) {
         val m = modelService.getModel(modelId) ?: throw IllegalArgumentException("Model not found: $modelId")
-        if (m.format == "pte") {
+        val runnable = m.format == ModelFormat.BURN_WEIGHTS.wireName || m.format == ModelFormat.MODEL_BUNDLE.wireName
+        if (runnable) {
           val inf = inferenceService.runInference(
             modelIdOrName = m.id,
             methodName = "forward",
             backend = backend,
-            inputs = listOf(ExecuTorchInputSpec("input_0", TensorDtype.FLOAT32, listOf(1L, 4L), rawLittleEndianBytes = NpyCodec.floatsToBytes(floatArrayOf(0.1f, 0.2f, 0.3f, 0.4f)))),
+            inputs = listOf(RuntimeInputSpec("input_0", TensorDtype.FLOAT32, listOf(1L, 4L), rawLittleEndianBytes = NpyCodec.floatsToBytes(floatArrayOf(0.1f, 0.2f, 0.3f, 0.4f)))),
             source = EventSource.MCP,
           )
           actualBackend = inf.actualBackend
           latencyMs = inf.latencyMs
           metrics.put("latency_ms", inf.latencyMs)
-          logs.appendLine("[ExecuTorch] ${m.name} on $actualBackend (${"%.2f".format(latencyMs)} ms)")
+          logs.appendLine("[ComputeRuntime] ${m.name} on $actualBackend (${"%.2f".format(latencyMs)} ms)")
         } else {
           actualBackend = m.format
         }
@@ -838,7 +844,7 @@ class McpModelAndLabTools(
         modelIdOrName = mid,
         methodName = e.methodName ?: "forward",
         backend = BackendType.entries.firstOrNull { it.wireName == e.backendRequested } ?: BackendType.AUTO,
-        inputs = listOf(ExecuTorchInputSpec("input_0", TensorDtype.FLOAT32, listOf(1, 4), rawLittleEndianBytes = NpyCodec.floatsToBytes(floatArrayOf(0.1f, 0.2f, 0.3f, 0.4f)))),
+        inputs = listOf(RuntimeInputSpec("input_0", TensorDtype.FLOAT32, listOf(1, 4), rawLittleEndianBytes = NpyCodec.floatsToBytes(floatArrayOf(0.1f, 0.2f, 0.3f, 0.4f)))),
         source = EventSource.MCP,
       )
       inferenceResultJson(res)
@@ -985,9 +991,9 @@ class McpModelAndLabTools(
     },
   )
 
-  private suspend fun parseInputSpecs(arr: JSONArray?): List<ExecuTorchInputSpec> {
+  private suspend fun parseInputSpecs(arr: JSONArray?): List<RuntimeInputSpec> {
     if (arr == null) return emptyList()
-    val out = mutableListOf<ExecuTorchInputSpec>()
+    val out = mutableListOf<RuntimeInputSpec>()
     for (i in 0 until arr.length()) {
       val obj = arr.getJSONObject(i)
       val name = obj.optString("name", "input_$i")
@@ -995,7 +1001,7 @@ class McpModelAndLabTools(
       if (tensorId != null) {
         val t = tensorService.getTensor(tensorId) ?: throw IllegalArgumentException("Tensor not found: $tensorId")
         val decoded = NpyCodec.decode(File(t.dataFilePath).readBytes())
-        out.add(ExecuTorchInputSpec(name, decoded.dtype, decoded.shape, rawLittleEndianBytes = decoded.rawLittleEndianBytes))
+        out.add(RuntimeInputSpec(name, decoded.dtype, decoded.shape, rawLittleEndianBytes = decoded.rawLittleEndianBytes))
       } else if (obj.has("values") && obj.has("shape")) {
         val shapeArr = obj.getJSONArray("shape")
         val shape = List(shapeArr.length()) { shapeArr.getLong(it) }
@@ -1003,9 +1009,9 @@ class McpModelAndLabTools(
         val valsArr = obj.getJSONArray("values")
         val doubles = DoubleArray(valsArr.length()) { valsArr.getDouble(it) }
         val bytes = NpyCodec.doublesToTypedBytes(doubles, dtype)
-        out.add(ExecuTorchInputSpec(name, dtype, shape, rawLittleEndianBytes = bytes))
+        out.add(RuntimeInputSpec(name, dtype, shape, rawLittleEndianBytes = bytes))
       } else if (obj.optBoolean("is_none", false)) {
-        out.add(ExecuTorchInputSpec(name, TensorDtype.FLOAT32, emptyList(), isNone = true))
+        out.add(RuntimeInputSpec(name, TensorDtype.FLOAT32, emptyList(), isNone = true))
       } else {
         throw IllegalArgumentException("Input '$name' must specify tensor_id or shape+values")
       }

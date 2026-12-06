@@ -7,8 +7,9 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import com.example.execlab.core.common.TensorDtype
-import com.example.execlab.executorch.runtime.ExecuTorchInputSpec
 import com.example.execlab.model.tensor.NpyCodec
+import com.example.execlab.multimodal.MultimodalFeatureExtractor
+import com.example.execlab.runtime.RuntimeInputSpec
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -64,9 +65,9 @@ data class ModelOutputFieldSchema(
 )
 
 data class ModelSchemaMetadata(
-  val schemaSource: String = "unavailable", // unavailable | configured | inferred
+  val schemaSource: String = "inferred",
   val category: ModelCategory = ModelCategory.GENERAL,
-  val note: String = "Binary .pte does not carry semantic input/output metadata; configure schema below or use Advanced Tensor Lab.",
+  val note: String = "Burn/ExecuLab model artifact schema.",
 )
 
 object ModelSchemaCodec {
@@ -136,7 +137,7 @@ object ModelSchemaCodec {
   fun parseExportMeta(json: String): ModelSchemaMetadata = runCatching {
     val o = JSONObject(json)
     ModelSchemaMetadata(
-      schemaSource = o.optString("schemaSource", "unavailable"),
+      schemaSource = o.optString("schemaSource", "inferred"),
       category = ModelCategory.fromWire(o.optString("category", "general")),
       note = o.optString("schemaNote", o.optString("validationNote", "")),
     )
@@ -146,34 +147,34 @@ object ModelSchemaCodec {
     return when (category) {
       ModelCategory.VISION -> listOf(
         ModelInputFieldSchema(
-          name = "pixel_values",
+          name = "image_features",
           role = InputRole.IMAGE,
           dtype = TensorDtype.FLOAT32,
-          shape = listOf(1L, 3L, 224L, 224L),
-          dynamic = false,
-          preprocessing = "imagenet",
-          description = "RGB image resized to 224x224 NCHW",
+          shape = listOf(1L, 16L),
+          dynamic = true,
+          preprocessing = "zero_one",
+          description = "Image feature vector (or NCHW image tensor)",
         )
       ) to listOf(
         ModelOutputFieldSchema(
           name = "logits",
           role = "probabilities",
           dtype = TensorDtype.FLOAT32,
-          shape = listOf(1L, 1000L),
+          shape = listOf(1L, 4L),
         )
       )
       ModelCategory.GENERATIVE -> listOf(
         ModelInputFieldSchema(
-          name = "input_ids",
+          name = "text_features",
           role = InputRole.TEXT,
-          dtype = TensorDtype.INT64,
-          shape = listOf(1L, 32L),
+          dtype = TensorDtype.FLOAT32,
+          shape = listOf(1L, 16L),
           dynamic = true,
-          preprocessing = "ascii_tokens",
-          description = "Tokenized text prompt",
+          preprocessing = "hash_tokens",
+          description = "Tokenized / hashed text feature sequence",
         )
       ) to listOf(
-        ModelOutputFieldSchema(name = "logits", role = "logits", dtype = TensorDtype.FLOAT32, shape = listOf(1L, 32L))
+        ModelOutputFieldSchema(name = "logits", role = "logits", dtype = TensorDtype.FLOAT32, shape = listOf(1L, 16L))
       )
       ModelCategory.CLASSIFIER -> listOf(
         ModelInputFieldSchema(
@@ -183,7 +184,7 @@ object ModelSchemaCodec {
           shape = listOf(1L, 4L),
           dynamic = true,
           preprocessing = "none",
-          description = "Numeric feature vector",
+          description = "Numeric or multimodal feature vector",
         )
       ) to listOf(
         ModelOutputFieldSchema(name = "class_logits", role = "probabilities", dtype = TensorDtype.FLOAT32, shape = listOf(1L, 3L), labels = listOf("class_0", "class_1", "class_2"))
@@ -192,14 +193,14 @@ object ModelSchemaCodec {
         ModelInputFieldSchema(
           name = "text_input",
           role = InputRole.TEXT,
-          dtype = TensorDtype.INT64,
-          shape = listOf(1L, 64L),
+          dtype = TensorDtype.FLOAT32,
+          shape = listOf(1L, 32L),
           dynamic = true,
           preprocessing = "hash_tokens",
-          description = "Text sequence mapped to token IDs",
+          description = "Hashed n-gram text embedding input",
         )
       ) to listOf(
-        ModelOutputFieldSchema(name = "embedding", role = "embedding", dtype = TensorDtype.FLOAT32, shape = listOf(1L, 384L))
+        ModelOutputFieldSchema(name = "embedding", role = "embedding", dtype = TensorDtype.FLOAT32, shape = listOf(1L, 32L))
       )
       ModelCategory.REGRESSOR -> listOf(
         ModelInputFieldSchema(
@@ -229,55 +230,66 @@ object ModelSchemaCodec {
 }
 
 object InputPreprocessor {
-  fun buildTextSpec(schema: ModelInputFieldSchema, text: String): ExecuTorchInputSpec {
+  fun buildTextSpec(schema: ModelInputFieldSchema, text: String): RuntimeInputSpec {
     if (schema.preprocessing == "string_evalue") {
-      return ExecuTorchInputSpec(
+      return RuntimeInputSpec(
         name = schema.name,
         dtype = TensorDtype.UINT8,
         shape = emptyList(),
         scalarString = text,
       )
     }
-    val seqLen = (schema.shape.lastOrNull()?.toInt() ?: 16).coerceIn(1, 512)
+    val featDim = (schema.shape.lastOrNull()?.toInt() ?: 16).coerceIn(1, 512)
     val batch = (schema.shape.firstOrNull()?.toInt() ?: 1).coerceIn(1, 16)
-    val total = batch * seqLen
+    val floats = if (schema.dtype == TensorDtype.FLOAT32) {
+      val vec = MultimodalFeatureExtractor.extractTextFeatures(text, featDim)
+      FloatArray(batch * featDim) { idx -> vec[idx % featDim] }
+    } else {
+      null
+    }
+    if (floats != null) {
+      return RuntimeInputSpec(
+        name = schema.name,
+        dtype = TensorDtype.FLOAT32,
+        shape = listOf(batch.toLong(), featDim.toLong()),
+        rawLittleEndianBytes = NpyCodec.floatsToBytes(floats),
+      )
+    }
+
+    val total = batch * featDim
     val ids = LongArray(total)
     val tokens = if (schema.preprocessing == "hash_tokens") {
       text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.map { (it.hashCode() and 0x7FFF).toLong() }
     } else {
       text.toByteArray(Charsets.UTF_8).map { (it.toInt() and 0xFF).toLong() }
     }
-    for (i in 0 until minOf(seqLen, tokens.size)) {
+    for (i in 0 until minOf(featDim, tokens.size)) {
       ids[i] = tokens[i]
     }
     return when (schema.dtype) {
       TensorDtype.INT32 -> {
         val bb = ByteBuffer.allocate(total * 4).order(ByteOrder.LITTLE_ENDIAN)
         ids.forEach { bb.putInt(it.toInt()) }
-        ExecuTorchInputSpec(schema.name, TensorDtype.INT32, listOf(batch.toLong(), seqLen.toLong()), rawLittleEndianBytes = bb.array())
-      }
-      TensorDtype.FLOAT32 -> {
-        val floats = FloatArray(total) { idx -> ids[idx].toFloat() }
-        ExecuTorchInputSpec(schema.name, TensorDtype.FLOAT32, listOf(batch.toLong(), seqLen.toLong()), rawLittleEndianBytes = NpyCodec.floatsToBytes(floats))
+        RuntimeInputSpec(schema.name, TensorDtype.INT32, listOf(batch.toLong(), featDim.toLong()), rawLittleEndianBytes = bb.array())
       }
       else -> {
         val bb = ByteBuffer.allocate(total * 8).order(ByteOrder.LITTLE_ENDIAN)
         ids.forEach { bb.putLong(it) }
-        ExecuTorchInputSpec(schema.name, TensorDtype.INT64, listOf(batch.toLong(), seqLen.toLong()), rawLittleEndianBytes = bb.array())
+        RuntimeInputSpec(schema.name, TensorDtype.INT64, listOf(batch.toLong(), featDim.toLong()), rawLittleEndianBytes = bb.array())
       }
     }
   }
 
-  fun buildScalarSpec(schema: ModelInputFieldSchema, rawValue: String): ExecuTorchInputSpec {
+  fun buildScalarSpec(schema: ModelInputFieldSchema, rawValue: String): RuntimeInputSpec {
     val trimmed = rawValue.trim()
     return when (schema.dtype) {
-      TensorDtype.BOOL -> ExecuTorchInputSpec(schema.name, TensorDtype.BOOL, emptyList(), scalarBool = trimmed.equals("true", true) || trimmed == "1")
-      TensorDtype.INT64, TensorDtype.INT32 -> ExecuTorchInputSpec(schema.name, TensorDtype.INT64, emptyList(), scalarInt = trimmed.toLongOrNull() ?: 0L)
-      else -> ExecuTorchInputSpec(schema.name, TensorDtype.FLOAT64, emptyList(), scalarDouble = trimmed.toDoubleOrNull() ?: 0.0)
+      TensorDtype.BOOL -> RuntimeInputSpec(schema.name, TensorDtype.BOOL, emptyList(), scalarBool = trimmed.equals("true", true) || trimmed == "1")
+      TensorDtype.INT64, TensorDtype.INT32 -> RuntimeInputSpec(schema.name, TensorDtype.INT64, emptyList(), scalarInt = trimmed.toLongOrNull() ?: 0L)
+      else -> RuntimeInputSpec(schema.name, TensorDtype.FLOAT64, emptyList(), scalarDouble = trimmed.toDoubleOrNull() ?: 0.0)
     }
   }
 
-  fun buildArraySpec(schema: ModelInputFieldSchema, valuesText: String, shapeText: String): ExecuTorchInputSpec {
+  fun buildArraySpec(schema: ModelInputFieldSchema, valuesText: String, shapeText: String): RuntimeInputSpec {
     val parsedShape = shapeText.split(',').mapNotNull { it.trim().toLongOrNull() }.filter { it > 0L }
       .ifEmpty { schema.shape.ifEmpty { listOf(1L, 4L) } }
     val count = parsedShape.fold(1L) { acc, d -> acc * d }.toInt().coerceIn(1, 262_144)
@@ -302,10 +314,10 @@ object InputPreprocessor {
         NpyCodec.floatsToBytes(floats)
       }
     }
-    return ExecuTorchInputSpec(schema.name, schema.dtype, parsedShape, rawLittleEndianBytes = rawBytes)
+    return RuntimeInputSpec(schema.name, schema.dtype, parsedShape, rawLittleEndianBytes = rawBytes)
   }
 
-  fun buildImageSpecFromUri(context: Context, uri: Uri, schema: ModelInputFieldSchema): Pair<ExecuTorchInputSpec, String> {
+  fun buildImageSpecFromUri(context: Context, uri: Uri, schema: ModelInputFieldSchema): Pair<RuntimeInputSpec, String> {
     val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
       ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, _, _ ->
         decoder.isMutableRequired = false
@@ -314,6 +326,19 @@ object InputPreprocessor {
     } else {
       @Suppress("DEPRECATION")
       MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
+    }
+
+    // If schema expects a 1D feature vector (e.g. [1, D]), extract compact visual patch + RGB features!
+    if (schema.shape.size <= 2) {
+      val featDim = (schema.shape.lastOrNull()?.toInt() ?: 16).coerceIn(4, 256)
+      val vec = MultimodalFeatureExtractor.extractBitmapFeatures(bitmap, featDim)
+      val spec = RuntimeInputSpec(
+        name = schema.name,
+        dtype = TensorDtype.FLOAT32,
+        shape = listOf(1L, featDim.toLong()),
+        rawLittleEndianBytes = NpyCodec.floatsToBytes(vec),
+      )
+      return spec to "${bitmap.width}x${bitmap.height} -> [$featDim] RGB+patch vector"
     }
 
     val targetH = schema.shape.getOrNull(2)?.toInt()?.coerceIn(8, 512)
@@ -335,7 +360,7 @@ object InputPreprocessor {
         bytes[plane + i] = ((c shr 8) and 0xFF).toByte()
         bytes[2 * plane + i] = (c and 0xFF).toByte()
       }
-      ExecuTorchInputSpec(schema.name, TensorDtype.UINT8, shape, rawLittleEndianBytes = bytes)
+      RuntimeInputSpec(schema.name, TensorDtype.UINT8, shape, rawLittleEndianBytes = bytes)
     } else {
       val plane = targetH * targetW
       val floats = FloatArray(3 * plane)
@@ -364,16 +389,16 @@ object InputPreprocessor {
           }
         }
       }
-      ExecuTorchInputSpec(schema.name, TensorDtype.FLOAT32, shape, rawLittleEndianBytes = NpyCodec.floatsToBytes(floats))
+      RuntimeInputSpec(schema.name, TensorDtype.FLOAT32, shape, rawLittleEndianBytes = NpyCodec.floatsToBytes(floats))
     }
     return spec to "${bitmap.width}x${bitmap.height} -> ${targetW}x${targetH} NCHW ($norm)"
   }
 
-  fun buildFileSpec(file: File, schema: ModelInputFieldSchema): ExecuTorchInputSpec {
+  fun buildFileSpec(file: File, schema: ModelInputFieldSchema): RuntimeInputSpec {
     require(file.exists() && file.isFile) { "Input file not found: ${file.name}" }
     return if (file.extension.equals("npy", ignoreCase = true)) {
       val decoded = NpyCodec.decode(file.readBytes())
-      ExecuTorchInputSpec(schema.name, decoded.dtype, decoded.shape, rawLittleEndianBytes = decoded.rawLittleEndianBytes)
+      RuntimeInputSpec(schema.name, decoded.dtype, decoded.shape, rawLittleEndianBytes = decoded.rawLittleEndianBytes)
     } else {
       val text = file.readText()
       buildArraySpec(schema, text, schema.shape.joinToString(","))

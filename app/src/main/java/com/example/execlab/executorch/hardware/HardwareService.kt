@@ -12,6 +12,7 @@ import com.example.execlab.core.common.BackendType
 import com.example.execlab.core.common.EventSource
 import com.example.execlab.core.common.EventType
 import com.example.execlab.core.events.ApplicationEventBus
+import com.example.execlab.runtime.BurnNativeBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,6 +49,8 @@ data class HardwareProfile(
   val vulkanLevel: Int,
   val vulkanVersionString: String,
   val vulkanComputeSupported: Boolean,
+  val burnNativeLoaded: Boolean,
+  val burnVulkanReady: Boolean,
   val totalRamMb: Long,
   val availableRamMb: Long,
   val lowMemory: Boolean,
@@ -64,7 +67,10 @@ class HardwareService(
   private val _hardwareProfile = MutableStateFlow<HardwareProfile?>(null)
   val hardwareProfile: StateFlow<HardwareProfile?> = _hardwareProfile.asStateFlow()
 
-  suspend fun inspectHardware(source: EventSource = EventSource.SYSTEM): HardwareProfile =
+  suspend fun inspectHardware(
+    source: EventSource = EventSource.SYSTEM,
+    preferVulkan: Boolean = true,
+  ): HardwareProfile =
     withContext(Dispatchers.IO) {
       val pm = context.packageManager
       val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
@@ -75,55 +81,47 @@ class HardwareService(
       val gpuInfo = readGpuInfo()
       val vulkanInfo = readVulkanInfo(pm)
       val thermals = readThermals()
-
-      val socVendor = (Build.SOC_MANUFACTURER + " " + Build.HARDWARE).lowercase()
-      val hasQualcomm = socVendor.contains("qcom") || socVendor.contains("qualcomm") || socVendor.contains("snapdragon")
-      val hasMediaTek = socVendor.contains("mediatek") || socVendor.contains("mtk") || socVendor.contains("dimensity")
+      val burnProbe = BurnNativeBridge.probeRuntime(preferVulkan = preferVulkan)
 
       val backends = listOf(
+        BackendCapability(
+          backend = BackendType.VULKAN,
+          hardwarePresent = vulkanInfo.supported,
+          runtimeDelegateCompiledIn = burnProbe.nativeLoaded && burnProbe.vulkanWgpuReady,
+          note = when {
+            !vulkanInfo.supported -> "Vulkan hardware feature not reported by device PackageManager"
+            burnProbe.nativeLoaded && burnProbe.vulkanWgpuReady ->
+              "Burn WGPU Vulkan ${vulkanInfo.versionString} active on arm64-v8a GPU (used whenever Vulkan switch is ON)"
+            else ->
+              "Vulkan ${vulkanInfo.versionString} hardware ready; native libburn_lab.so not packaged in this local build (built in CI)"
+          },
+        ),
         BackendCapability(
           backend = BackendType.XNNPACK,
           hardwarePresent = true,
           runtimeDelegateCompiledIn = true,
-          note = "Bundled in ExecuTorch Android AAR (primary CPU delegate)",
-        ),
-        BackendCapability(
-          backend = BackendType.VULKAN,
-          hardwarePresent = vulkanInfo.supported,
-          runtimeDelegateCompiledIn = true,
-          note = if (vulkanInfo.supported) {
-            "Vulkan ${vulkanInfo.versionString} (level ${vulkanInfo.level}) detected; requires .pte lowered with Vulkan delegate"
+          note = if (burnProbe.nativeLoaded) {
+            "XNNPACK & Burn Flex pure-Rust CPU path active when Vulkan switch is OFF or unavailable"
           } else {
-            "Vulkan hardware feature not reported by PackageManager"
+            "XNNPACK CPU / Kotlin vectorized math fallback active"
           },
-        ),
-        BackendCapability(
-          backend = BackendType.QNN,
-          hardwarePresent = hasQualcomm,
-          runtimeDelegateCompiledIn = false,
-          note = if (hasQualcomm) "Qualcomm SoC detected, but QNN delegate .so is not bundled in base AAR" else "Non-Qualcomm hardware",
-        ),
-        BackendCapability(
-          backend = BackendType.MEDIATEK,
-          hardwarePresent = hasMediaTek,
-          runtimeDelegateCompiledIn = false,
-          note = if (hasMediaTek) "MediaTek SoC detected, but NeuroPilot delegate is not bundled" else "Non-MediaTek hardware",
         ),
         BackendCapability(
           backend = BackendType.CPU_REFERENCE,
           hardwarePresent = true,
           runtimeDelegateCompiledIn = true,
-          note = "Portable C++ kernel fallback always available",
+          note = "Portable arm64 CPU reference backend always available",
         ),
       )
 
       val matrix = mapOf(
-        "ExecuTorch AAR" to "org.pytorch:executorch-android-vulkan:1.1.0",
-        "Chaquopy Plugin" to "17.2.0",
-        "Embedded Python" to "3.11 (ABI64 arm64-v8a / x86_64)",
-        "NumPy" to "Chaquopy cp311 Android wheel",
+        "Target ABI" to "arm64-v8a only (64-bit ARM)",
+        "ML Engine" to "Rust Burn 0.22 (wgpu Vulkan + flex CPU) & XNNPACK",
+        "libburn_lab.so" to if (burnProbe.nativeLoaded) "Loaded (${burnProbe.activeBackend})" else "Fallback (CI builds native .so)",
+        "Chaquopy Python" to "17.2.0 • Python 3.11 + NumPy (arm64-v8a)",
+        "Tunnel Binary" to "libcloudflared.so (TryCloudflare arm64 quick tunnel)",
         "minSdk / targetSdk" to "24 / 36",
-        "Active ABI" to (Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"),
+        "Device Primary ABI" to (Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"),
       )
 
       val profile = HardwareProfile(
@@ -132,7 +130,7 @@ class HardwareService(
         androidVersion = Build.VERSION.RELEASE ?: "unknown",
         apiLevel = Build.VERSION.SDK_INT,
         primaryAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown",
-        supportedAbis = Build.SUPPORTED_ABIS.toList(),
+        supportedAbis = Build.SUPPORTED_ABIS.filter { it == "arm64-v8a" }.ifEmpty { Build.SUPPORTED_ABIS.toList() },
         cpuHardware = cpuInfo.first,
         cpuCores = Runtime.getRuntime().availableProcessors(),
         cpuFeatures = cpuInfo.second,
@@ -143,6 +141,8 @@ class HardwareService(
         vulkanLevel = vulkanInfo.level,
         vulkanVersionString = vulkanInfo.versionString,
         vulkanComputeSupported = vulkanInfo.computeSupported,
+        burnNativeLoaded = burnProbe.nativeLoaded,
+        burnVulkanReady = burnProbe.vulkanWgpuReady,
         totalRamMb = memInfo.totalMem / (1024L * 1024L),
         availableRamMb = memInfo.availMem / (1024L * 1024L),
         lowMemory = memInfo.lowMemory,
@@ -154,7 +154,7 @@ class HardwareService(
       eventBus.emit(
         type = EventType.HARDWARE_TELEMETRY_UPDATED,
         source = source,
-        summary = "Hardware inspected: ${profile.primaryAbi}, ${profile.cpuCores} cores, Vulkan=${profile.vulkanSupported}",
+        summary = "Hardware inspected: ${profile.primaryAbi}, ${profile.cpuCores} cores, VulkanHW=${profile.vulkanSupported}, BurnSO=${profile.burnNativeLoaded}",
       )
       profile
     }

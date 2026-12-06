@@ -6,7 +6,11 @@ import org.json.JSONObject
 data class TrainingLayerSpec(
   val inFeatures: Int,
   val outFeatures: Int,
-  val activation: String = "relu", // relu | tanh | sigmoid | linear | softmax
+  val activation: String = "relu", // relu | gelu | tanh | sigmoid | linear | softmax
+  val layerType: String = "linear", // linear | conv1d | layernorm | residual
+  val kernelSize: Int = 3,
+  val useNorm: Boolean = false,
+  val useResidual: Boolean = false,
 )
 
 data class SplitConfig(
@@ -56,14 +60,14 @@ data class ExportInputSpec(
   val dtype: String = "float32",
   val shape: List<Long> = listOf(1L, 4L),
   val dynamicBatch: Boolean = true,
-  val targetBackend: String = "xnnpack", // xnnpack | vulkan | cpu_ref
-  val remoteExporterUrl: String = "",
+  val targetBackend: String = "auto", // auto | vulkan | xnnpack | cpu_ref
+  val exportFormat: String = "weights_json", // weights_json | bundle
 )
 
 data class ExportPipelineStageResult(
   val stageNumber: Int,
   val title: String,
-  val status: String, // OK | SKIPPED | REMOTE_REQUIRED | FAILED
+  val status: String, // OK | SKIPPED | FAILED
   val detail: String,
 )
 
@@ -72,7 +76,7 @@ data class ExportModelResult(
   val checkpointId: String,
   val registeredModelId: String,
   val registeredModelName: String,
-  val artifactFormat: String, // pte | bundle
+  val artifactFormat: String, // weights_json | bundle
   val artifactPath: String,
   val hostAotScriptPath: String,
   val stages: List<ExportPipelineStageResult>,
@@ -84,9 +88,13 @@ object TrainingJsonCodec {
     val arr = JSONArray()
     layers.forEach { l ->
       arr.put(JSONObject().apply {
+        put("layer_type", l.layerType)
         put("in_features", l.inFeatures)
         put("out_features", l.outFeatures)
         put("activation", l.activation)
+        put("kernel_size", l.kernelSize)
+        put("use_norm", l.useNorm)
+        put("use_residual", l.useResidual)
       })
     }
     return arr.toString()
@@ -100,6 +108,10 @@ object TrainingJsonCodec {
         inFeatures = o.optInt("in_features", 4),
         outFeatures = o.optInt("out_features", 4),
         activation = o.optString("activation", "relu"),
+        layerType = o.optString("layer_type", "linear"),
+        kernelSize = o.optInt("kernel_size", 3),
+        useNorm = o.optBoolean("use_norm", false),
+        useResidual = o.optBoolean("use_residual", false),
       )
     }
   }.getOrDefault(emptyList())
@@ -110,21 +122,46 @@ object TrainingJsonCodec {
     outputDim: Int,
     hiddenUnits: List<Int> = listOf(16, 8),
     hiddenActivation: String = "relu",
+    layerType: String = when (architectureType) {
+      "conv1d_sequence" -> "conv1d"
+      "residual_mlp" -> "residual"
+      else -> "linear"
+    },
+    useNorm: Boolean = architectureType == "residual_mlp" || architectureType == "text_classifier",
   ): List<TrainingLayerSpec> {
     if (architectureType == "linear_logistic") {
-      return listOf(TrainingLayerSpec(inputDim, outputDim, "linear"))
+      return listOf(TrainingLayerSpec(inputDim, outputDim, "linear", layerType = "linear"))
     }
     val dims = listOf(inputDim) + hiddenUnits.filter { it > 0 }
     val out = mutableListOf<TrainingLayerSpec>()
     for (i in 0 until dims.size - 1) {
-      out.add(TrainingLayerSpec(dims[i], dims[i + 1], hiddenActivation))
+      val lIn = dims[i]
+      val lOut = dims[i + 1]
+      val isConvFirst = i == 0 && layerType == "conv1d"
+      val isRes = layerType == "residual" && lIn == lOut
+      out.add(
+        TrainingLayerSpec(
+          inFeatures = lIn,
+          outFeatures = lOut,
+          activation = hiddenActivation,
+          layerType = if (isConvFirst) "conv1d" else if (isRes) "residual" else "linear",
+          kernelSize = if (isConvFirst) 3 else 1,
+          useNorm = useNorm,
+          useResidual = isRes,
+        )
+      )
     }
-    out.add(TrainingLayerSpec(dims.last(), outputDim, "linear"))
+    out.add(TrainingLayerSpec(dims.last(), outputDim, "linear", layerType = "linear"))
     return out
   }
 
   fun countParameters(layers: List<TrainingLayerSpec>): Long =
-    layers.sumOf { it.inFeatures.toLong() * it.outFeatures.toLong() + it.outFeatures.toLong() }
+    layers.sumOf {
+      val base = it.inFeatures.toLong() * it.outFeatures.toLong() + it.outFeatures.toLong()
+      val convExtra = if (it.layerType == "conv1d") it.kernelSize.toLong() + 1L else 0L
+      val normExtra = if (it.useNorm || it.layerType == "layernorm") it.outFeatures.toLong() * 2L else 0L
+      base + convExtra + normExtra
+    }
 
   fun encodeSplit(s: SplitConfig): String = JSONObject().apply {
     put("train_ratio", s.trainRatio)
@@ -206,10 +243,7 @@ object TrainingJsonCodec {
     import numpy as np
     import execlab
 
-    # NumPy-based Neural Network Training Script for '$modelName'
-    # NOTE: PyTorch full autograd is not bundled in Android Chaquopy;
-    # this runs vectorized NumPy forward/backward passes directly on-device.
-
+    # On-device NumPy / Burn Playground Script for '$modelName'
     datasets = execlab.datasets.list()
     print(f"Found {len(datasets)} datasets in studio")
 

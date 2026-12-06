@@ -1,5 +1,9 @@
 package com.example.execlab.feature.datasets
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -24,9 +28,13 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FileOpen
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Sensors
 import androidx.compose.material.icons.outlined.TableChart
+import androidx.compose.material.icons.outlined.TextFields
+import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -39,7 +47,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -59,6 +66,7 @@ import com.example.execlab.feature.workspace.ExecuLabViewModel
 import com.example.execlab.feature.workspace.SectionHeader
 import com.example.execlab.feature.workspace.StatusPill
 import com.example.execlab.feature.workspace.StudioCard
+import com.example.execlab.multimodal.LiveStreamCapturePanel
 import com.example.ui.theme.MonoFontFamily
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -84,6 +92,35 @@ fun DatasetsScreen(
     }
   }
   var hasUnsavedRowEdits by remember(preview?.datasetId) { mutableStateOf(false) }
+
+  // Multimodal builder state
+  var showMultimodalLab by remember { mutableStateOf(true) }
+  var textCorpusName by remember { mutableStateOf("text_intent_corpus") }
+  var textCorpusLines by remember {
+    mutableStateOf(
+      "positive|Burn Vulkan GPU acceleration executes fast on mobile\n" +
+        "positive|Rust tensor kernel compiled cleanly for arm64\n" +
+        "negative|Kernel compile timed out without shader cache\n" +
+        "negative|Out of memory error during large batch allocation\n" +
+        "question|How do I switch between Vulkan and XNNPACK?\n" +
+        "question|Which dataset columns are mapped to labels?"
+    )
+  }
+  var multimodalDim by remember { mutableIntStateOf(16) }
+  var mediaDatasetName by remember { mutableStateOf("multimodal_stream_data") }
+  var mediaSampleLabel by remember { mutableStateOf("sample") }
+  var captureLiveToDataset by remember { mutableStateOf(false) }
+
+  val imageSamplePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+    if (uri != null) {
+      viewModel.importImageDatasetSample(uri, mediaSampleLabel, mediaDatasetName, multimodalDim)
+    }
+  }
+  val videoSamplePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+    if (uri != null) {
+      viewModel.importVideoDatasetSamples(uri, mediaSampleLabel, mediaDatasetName, multimodalDim)
+    }
+  }
 
   LazyColumn(
     modifier = Modifier
@@ -124,6 +161,114 @@ fun DatasetsScreen(
           ) {
             Icon(Icons.Outlined.TableChart, contentDescription = "Generate CSV", modifier = Modifier.size(16.dp))
             Text(" Sample CSV", style = MaterialTheme.typography.labelMedium)
+          }
+          OutlinedButton(
+            onClick = { showMultimodalLab = !showMultimodalLab },
+            modifier = Modifier.testTag("toggle_multimodal_lab_btn"),
+          ) {
+            Icon(Icons.Outlined.Sensors, contentDescription = "Toggle multimodal lab", modifier = Modifier.size(16.dp))
+            Text(if (showMultimodalLab) " Hide Multimodal" else " Multimodal Lab", style = MaterialTheme.typography.labelMedium)
+          }
+        }
+      }
+    }
+
+    if (showMultimodalLab) {
+      item {
+        StudioCard(borderColor = MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f)) {
+          SectionHeader(
+            title = "Multimodal Corpus & Live Stream Lab",
+            subtitle = "Text embeddings, image/video file frames, and live Audio/CameraX streams",
+            icon = Icons.Outlined.Sensors,
+          )
+          FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Feature Dim:", style = MaterialTheme.typography.labelMedium, modifier = Modifier.align(Alignment.CenterVertically))
+            listOf(8, 16, 32).forEach { dim ->
+              FilterChip(
+                selected = multimodalDim == dim,
+                onClick = { multimodalDim = dim },
+                label = { Text("${dim}D", style = MaterialTheme.typography.labelSmall) },
+              )
+            }
+          }
+
+          // Primary: Text Data Corpus Vectorizer
+          Text("1. Text Corpus Builder (Primary)", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+          OutlinedTextField(
+            value = textCorpusName,
+            onValueChange = { textCorpusName = it },
+            label = { Text("Text Dataset Name") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("text_corpus_name_input"),
+          )
+          OutlinedTextField(
+            value = textCorpusLines,
+            onValueChange = { textCorpusLines = it },
+            label = { Text("Labeled Text Lines (label|text per line)") },
+            minLines = 3,
+            maxLines = 6,
+            textStyle = TextStyle(fontFamily = MonoFontFamily, fontSize = 11.sp),
+            modifier = Modifier.fillMaxWidth().testTag("text_corpus_lines_input"),
+          )
+          Button(
+            onClick = { viewModel.createTextCorpusDataset(textCorpusName, textCorpusLines, multimodalDim) },
+            modifier = Modifier.fillMaxWidth().testTag("build_text_dataset_btn"),
+          ) {
+            Icon(Icons.Outlined.TextFields, contentDescription = "Build text corpus dataset", modifier = Modifier.size(16.dp))
+            Text(" Build Vectorized Text Dataset (${multimodalDim}D)")
+          }
+
+          // Media Files & Live Streams
+          Text("2. Image, Video File & Live Sensor Streams", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+              value = mediaDatasetName,
+              onValueChange = { mediaDatasetName = it },
+              label = { Text("Target Dataset") },
+              singleLine = true,
+              modifier = Modifier.weight(1.2f),
+            )
+            OutlinedTextField(
+              value = mediaSampleLabel,
+              onValueChange = { mediaSampleLabel = it },
+              label = { Text("Class Label") },
+              singleLine = true,
+              modifier = Modifier.weight(0.8f),
+            )
+          }
+          FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            OutlinedButton(
+              onClick = {
+                imageSamplePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+              },
+              modifier = Modifier.testTag("extract_image_sample_btn"),
+            ) {
+              Icon(Icons.Outlined.Image, contentDescription = "Extract image file", modifier = Modifier.size(16.dp))
+              Text(" Image File -> Row", style = MaterialTheme.typography.labelSmall)
+            }
+            OutlinedButton(
+              onClick = {
+                videoSamplePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+              },
+              modifier = Modifier.testTag("extract_video_sample_btn"),
+            ) {
+              Icon(Icons.Outlined.Videocam, contentDescription = "Extract video file", modifier = Modifier.size(16.dp))
+              Text(" Video File -> Frames", style = MaterialTheme.typography.labelSmall)
+            }
+            FilterChip(
+              selected = captureLiveToDataset,
+              onClick = { captureLiveToDataset = !captureLiveToDataset },
+              label = { Text(if (captureLiveToDataset) "Recording Live Stream" else "Enable Live Capture") },
+              modifier = Modifier.testTag("toggle_live_capture_dataset_chip"),
+            )
+          }
+          if (captureLiveToDataset) {
+            LiveStreamCapturePanel(
+              featureDim = multimodalDim,
+              onFeatureFrame = { vec, modality ->
+                viewModel.appendLiveStreamSample(mediaDatasetName, vec, mediaSampleLabel, modality)
+              },
+            )
           }
         }
       }

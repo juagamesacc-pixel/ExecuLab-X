@@ -16,12 +16,12 @@ class McpPromptProvider {
       "Use `python.execute` to create a structured Python script under `scripts/` for '$topic', compute results with NumPy, save artifacts as `.npy` or `.json`, and record an experiment via `execlab.experiments.save`."
     },
     McpPromptDefinition(
-      name = "benchmark_pte_model",
-      description = "Inspect a registered .pte model and benchmark compatible backends.",
+      name = "benchmark_model",
+      description = "Inspect a registered Burn model weights artifact or bundle and benchmark compatible backends.",
       argumentsSchema = listOf("model_id" to "Target model ID"),
     ) { args ->
       val mid = args.optString("model_id", "")
-      "Call `model.inspect` for '$mid', verify its methods with `model.get_methods`, check `hardware.backends`, and run `hardware.benchmark` across supported backends."
+      "Call `model.inspect` for '$mid', verify its methods with `model.get_methods`, check `hardware.backends`, and run `hardware.benchmark` across supported Vulkan/XNNPACK backends."
     },
     McpPromptDefinition(
       name = "inspect_workspace",

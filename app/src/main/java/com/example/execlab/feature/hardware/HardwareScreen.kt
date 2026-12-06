@@ -50,7 +50,9 @@ fun HardwareScreen(viewModel: ExecuLabViewModel) {
   val benchmarks by viewModel.benchmarks.collectAsStateWithLifecycle()
   val lastResult by viewModel.lastInferenceResult.collectAsStateWithLifecycle()
 
-  val pteModels = models.filter { it.format == ModelFormat.EXECUTORCH_PTE.wireName }
+  val runnableModels = models.filter {
+    it.format == ModelFormat.BURN_WEIGHTS.wireName || it.format == ModelFormat.MODEL_BUNDLE.wireName
+  }
 
   LazyColumn(
     modifier = Modifier
@@ -168,18 +170,18 @@ fun HardwareScreen(viewModel: ExecuLabViewModel) {
           subtitle = "Warmup runs, P50/P90/P95 latency, throughput & fallback detection",
           icon = Icons.Outlined.Speed,
         )
-        if (pteModels.isEmpty()) {
+        if (runnableModels.isEmpty()) {
           EmptyStudioState(
             icon = Icons.Outlined.Speed,
-            title = "No .pte Models to Benchmark",
-            hint = "Import an ExecuTorch .pte model in Models to run XNNPACK vs Vulkan acceleration benchmarks.",
+            title = "No Burn Models to Benchmark",
+            hint = "Train/export or import a Burn weights (.weights.json) or bundle (.zip) model in Models/Training to benchmark Vulkan vs XNNPACK.",
           )
         } else {
-          pteModels.forEach { m ->
+          runnableModels.forEach { m ->
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
               Text(m.name, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-              Button(onClick = { viewModel.runBenchmarkJob(m.id, "forward", listOf(BackendType.XNNPACK, BackendType.VULKAN)) }) {
-                Text("Benchmark XNNPACK vs Vulkan", style = MaterialTheme.typography.labelSmall)
+              Button(onClick = { viewModel.runBenchmarkJob(m.id, "forward", listOf(BackendType.VULKAN, BackendType.XNNPACK)) }) {
+                Text("Benchmark Vulkan vs XNNPACK", style = MaterialTheme.typography.labelSmall)
               }
             }
           }

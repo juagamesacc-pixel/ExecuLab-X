@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -99,12 +100,117 @@ fun McpScreen(viewModel: ExecuLabViewModel) {
           StatusPill(label = "${tools.size} Tools", color = MaterialTheme.colorScheme.primary)
           StatusPill(label = "${resources.size} Resources", color = MaterialTheme.colorScheme.primary)
           StatusPill(label = "Requests: ${mcpState.totalRequests}", color = MaterialTheme.colorScheme.onSurfaceVariant)
-          StatusPill(label = if (policy.localhostOnly) "Localhost Only" else "Remote Auth On", color = MaterialTheme.colorScheme.tertiary)
+          StatusPill(
+            label = when {
+              !policy.authEnabled -> "Auth Disabled"
+              policy.localhostOnly -> "Localhost Only"
+              else -> "Remote Auth On"
+            },
+            color = if (!policy.authEnabled) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
+          )
         }
         Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
           listOf("control" to "Control & Test", "tools" to "Tools (${tools.size})", "resources" to "Resources (${resources.size})", "logs" to "History (${mcpLogs.size})").forEach { (k, lbl) ->
             FilterChip(selected = selectedTab == k, onClick = { selectedTab = k }, label = { Text(lbl) })
           }
+        }
+      }
+    }
+
+    // Cloudflare Quick Tunnel Card (trycloudflare.com)
+    item {
+      StudioCard(
+        borderColor = if (mcpState.tunnelRunning) MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f) else MaterialTheme.colorScheme.outlineVariant,
+      ) {
+        SectionHeader(
+          title = "Cloudflare Quick Tunnel (trycloudflare)",
+          subtitle = "Expose local MCP server to the internet via ephemeral HTTPS tunnel",
+          icon = Icons.Outlined.Public,
+          trailing = {
+            Button(
+              onClick = {
+                if (mcpState.tunnelRunning) viewModel.stopCloudflareTunnel()
+                else viewModel.startCloudflareTunnel()
+              },
+              modifier = Modifier.testTag("toggle_tunnel_btn"),
+            ) {
+              Text(if (mcpState.tunnelRunning) "Stop Tunnel" else "Start Tunnel", style = MaterialTheme.typography.labelMedium)
+            }
+          },
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          StatusPill(
+            label = "Tunnel: ${mcpState.tunnelStatus}",
+            color = when {
+              mcpState.tunnelUrl != null -> MaterialTheme.colorScheme.secondary
+              mcpState.tunnelRunning -> MaterialTheme.colorScheme.tertiary
+              mcpState.tunnelBinaryAvailable -> MaterialTheme.colorScheme.primary
+              else -> MaterialTheme.colorScheme.error
+            },
+          )
+          StatusPill(
+            label = if (mcpState.tunnelBinaryAvailable) "libcloudflared.so READY" else "CI Binary Not Bundled",
+            color = if (mcpState.tunnelBinaryAvailable) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+          )
+          StatusPill(
+            label = if (policy.authEnabled) "Bearer Auth ON" else "Auth OFF (Public)",
+            color = if (policy.authEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+          )
+        }
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text("Enable MCP Authentication", style = MaterialTheme.typography.titleSmall)
+            Text(
+              if (policy.authEnabled) {
+                "Bearer token required for Cloudflare tunnel & remote clients"
+              } else {
+                "Authentication disabled — anyone with the URL can call MCP tools"
+              },
+              style = MaterialTheme.typography.bodySmall,
+              color = if (policy.authEnabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+            )
+          }
+          Switch(
+            checked = policy.authEnabled,
+            onCheckedChange = { enabled ->
+              viewModel.updateSecurityPolicy { it.copy(authEnabled = enabled) }
+            },
+            modifier = Modifier.testTag("mcp_auth_toggle_switch"),
+          )
+        }
+        mcpState.tunnelUrl?.let { url ->
+          val authLine = if (policy.authEnabled) {
+            "Header: Authorization: Bearer ${policy.authToken}"
+          } else {
+            "Authentication: Disabled (open access)"
+          }
+          Text(
+            "Public Endpoints:\n• JSON-RPC: $url/mcp\n• SSE Stream: $url/sse\n$authLine",
+            style = TextStyle(fontFamily = MonoFontFamily, fontSize = 11.sp, color = MaterialTheme.colorScheme.secondary),
+            modifier = Modifier
+              .fillMaxWidth()
+              .background(MaterialTheme.colorScheme.surface, MaterialTheme.shapes.small)
+              .border(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f), MaterialTheme.shapes.small)
+              .padding(8.dp)
+              .testTag("cloudflare_tunnel_url"),
+          )
+        }
+        mcpState.tunnelLastError?.let { err ->
+          Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+        if (mcpState.tunnelLogs.isNotEmpty()) {
+          Text(
+            mcpState.tunnelLogs.takeLast(8).joinToString("\n"),
+            style = TextStyle(fontFamily = MonoFontFamily, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant),
+            modifier = Modifier
+              .fillMaxWidth()
+              .background(MaterialTheme.colorScheme.surface, MaterialTheme.shapes.small)
+              .padding(6.dp),
+          )
         }
       }
     }

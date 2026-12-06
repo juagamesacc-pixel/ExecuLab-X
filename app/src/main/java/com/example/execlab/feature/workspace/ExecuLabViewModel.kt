@@ -10,6 +10,7 @@ import com.example.execlab.app.ApplicationServiceRegistry
 import com.example.execlab.app.ExecuLabApplication
 import com.example.execlab.core.common.BackendType
 import com.example.execlab.core.common.EventSource
+import com.example.execlab.core.common.ModelFormat
 import com.example.execlab.core.common.TensorDtype
 import com.example.execlab.core.database.BenchmarkEntity
 import com.example.execlab.core.database.DatasetEntity
@@ -32,7 +33,6 @@ import com.example.execlab.core.permissions.SecurityPolicy
 import com.example.execlab.data.repositories.McpServerRuntimeState
 import com.example.execlab.data.repositories.RuntimeStatusSnapshot
 import com.example.execlab.executorch.hardware.HardwareProfile
-import com.example.execlab.executorch.runtime.ExecuTorchInputSpec
 import com.example.execlab.feature.datasets.DatasetPreview
 import com.example.execlab.model.inference.InferenceRunResult
 import com.example.execlab.model.registry.InputPreprocessor
@@ -41,11 +41,14 @@ import com.example.execlab.model.registry.ModelInputFieldSchema
 import com.example.execlab.model.registry.ModelOutputFieldSchema
 import com.example.execlab.model.tensor.NpyCodec
 import com.example.execlab.model.tensor.TensorDiffResult
+import com.example.execlab.multimodal.MultimodalFeatureExtractor
 import com.example.execlab.python.packages.CuratedPythonPackage
 import com.example.execlab.python.runtime.InstalledPackageInfo
 import com.example.execlab.python.runtime.PythonExecutionMode
 import com.example.execlab.python.runtime.PythonExecutionRequest
 import com.example.execlab.python.runtime.PythonExecutionResult
+import com.example.execlab.runtime.BurnNativeBridge
+import com.example.execlab.runtime.RuntimeInputSpec
 import com.example.execlab.training.ExportInputSpec
 import com.example.execlab.training.ExportModelResult
 import com.example.execlab.training.SplitConfig
@@ -79,6 +82,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
   val liveEvents: StateFlow<List<AppEvent>> = registry.stateRepository.liveEvents
   val externalSyncBadge: StateFlow<SyncBadgeState?> = registry.stateRepository.externalSyncBadge
   val runtimeStatus: StateFlow<RuntimeStatusSnapshot> = registry.stateRepository.runtimeStatus
+  val vulkanEnabled: StateFlow<Boolean> = registry.runtimePreferences.vulkanEnabled
   val mcpServerState: StateFlow<McpServerRuntimeState> = registry.stateRepository.mcpServerState
   val mcpLogs = registry.stateRepository.mcpRequestLogs
   val securityPolicy: StateFlow<SecurityPolicy> = registry.securityService.policy
@@ -630,7 +634,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         val t = registry.tensorService.getTensor(tid)
           ?: throw IllegalArgumentException("Tensor not found: $tid")
         val decoded = NpyCodec.decode(File(t.dataFilePath).readBytes())
-        ExecuTorchInputSpec(
+        RuntimeInputSpec(
           name = "input_$idx",
           dtype = decoded.dtype,
           shape = decoded.shape,
@@ -658,7 +662,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     modelId: String,
     methodName: String,
     backend: BackendType,
-    specs: List<ExecuTorchInputSpec>,
+    specs: List<RuntimeInputSpec>,
     warmupRun: Boolean = false,
   ) = viewModelScope.launch {
     _isInferenceRunning.value = true
@@ -704,7 +708,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     }
   }
 
-  fun preprocessImageInput(uri: Uri, schema: ModelInputFieldSchema): Pair<ExecuTorchInputSpec, String>? {
+  fun preprocessImageInput(uri: Uri, schema: ModelInputFieldSchema): Pair<RuntimeInputSpec, String>? {
     return runCatching {
       InputPreprocessor.buildImageSpecFromUri(getApplication(), uri, schema)
     }.onFailure {
@@ -713,7 +717,28 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     }.getOrNull()
   }
 
-  fun preprocessFileUri(uri: Uri, schema: ModelInputFieldSchema): Pair<ExecuTorchInputSpec, String>? {
+  fun extractVideoInputSpec(uri: Uri, schema: ModelInputFieldSchema): Pair<RuntimeInputSpec, String>? {
+    return runCatching {
+      val dim = (schema.shape.lastOrNull()?.toInt() ?: 16).coerceIn(4, 256)
+      val (vec, _, summary) = MultimodalFeatureExtractor.extractVideoFeaturesFromUri(
+        context = getApplication(),
+        uri = uri,
+        featureDim = dim,
+      )
+      val spec = RuntimeInputSpec(
+        name = schema.name,
+        dtype = TensorDtype.FLOAT32,
+        shape = listOf(1L, dim.toLong()),
+        rawLittleEndianBytes = NpyCodec.floatsToBytes(vec),
+      )
+      spec to "Video ($summary) -> [1, $dim]"
+    }.onFailure {
+      _lastError.value = it.message
+      _statusMessage.value = "Video preprocessing failed: ${it.message}"
+    }.getOrNull()
+  }
+
+  fun preprocessFileUri(uri: Uri, schema: ModelInputFieldSchema): Pair<RuntimeInputSpec, String>? {
     return runCatching {
       val copied = copyUriToTempFile(getApplication(), uri, registry.filesystemService.tempRoot)
       val spec = InputPreprocessor.buildFileSpec(copied, schema)
@@ -724,7 +749,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
     }.getOrNull()
   }
 
-  fun preprocessWorkspaceFileInput(relativePath: String, schema: ModelInputFieldSchema): ExecuTorchInputSpec? {
+  fun preprocessWorkspaceFileInput(relativePath: String, schema: ModelInputFieldSchema): RuntimeInputSpec? {
     val pid = activeProjectId.value ?: return null
     return runCatching {
       val f = registry.filesystemService.resolveSafePath(pid, relativePath)
@@ -741,7 +766,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
         val specs = tensorIds.mapIndexed { idx, tid ->
           val t = registry.tensorService.getTensor(tid)!!
           val decoded = NpyCodec.decode(File(t.dataFilePath).readBytes())
-          ExecuTorchInputSpec("input_$idx", decoded.dtype, decoded.shape, rawLittleEndianBytes = decoded.rawLittleEndianBytes)
+          RuntimeInputSpec("input_$idx", decoded.dtype, decoded.shape, rawLittleEndianBytes = decoded.rawLittleEndianBytes)
         }
         val job = registry.inferenceService.startStreamingInference(modelId, methodName, backend, { specs }, 400L, 12, EventSource.UI)
         _statusMessage.value = "Streaming job ${job.id} started"
@@ -818,13 +843,17 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
       if (!modelId.isNullOrBlank() && status == "COMPLETED") {
         val model = registry.modelService.getModel(modelId)
-        if (model != null && model.format == "pte") {
+        val runnable = model != null && (
+          model.format == ModelFormat.BURN_WEIGHTS.wireName ||
+            model.format == ModelFormat.MODEL_BUNDLE.wireName
+          )
+        if (runnable) {
           val specs = if (!datasetId.isNullOrBlank()) {
             val preview = registry.datasetService.previewDataset(datasetId, offset = 0, limit = 1)
             val row = preview.rows.firstOrNull().orEmpty()
             val floats = row.mapNotNull { it.toFloatOrNull() }.ifEmpty { listOf(0.1f, 0.2f, 0.3f, 0.4f) }
             listOf(
-              ExecuTorchInputSpec(
+              RuntimeInputSpec(
                 name = "input_0",
                 dtype = TensorDtype.FLOAT32,
                 shape = listOf(1L, floats.size.toLong()),
@@ -833,7 +862,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
             )
           } else {
             listOf(
-              ExecuTorchInputSpec(
+              RuntimeInputSpec(
                 name = "input_0",
                 dtype = TensorDtype.FLOAT32,
                 shape = listOf(1L, 4L),
@@ -841,7 +870,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
               )
             )
           }
-          logs.appendLine("[ExecuTorch] Running inference on '${model.name}' (requested=${backend.wireName})...")
+          logs.appendLine("[ComputeRuntime] Running inference on '${model!!.name}' (requested=${backend.wireName})...")
           val inf = registry.inferenceService.runInference(
             modelIdOrName = model.id,
             methodName = "forward",
@@ -862,10 +891,10 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
                 .put("scalar_value", o.scalarValue)
             }
           ).toString()
-          logs.appendLine("[ExecuTorch] Completed on ${inf.actualBackend} in ${"%.2f".format(inf.latencyMs)} ms")
+          logs.appendLine("[ComputeRuntime] Completed on ${inf.actualBackend} in ${"%.2f".format(inf.latencyMs)} ms")
         } else if (model != null) {
           actualBackend = "Python/Metadata"
-          logs.appendLine("[Model] Linked non-PTE artifact '${model.name}' (${model.format})")
+          logs.appendLine("[Model] Linked non-executable artifact '${model.name}' (${model.format})")
         }
       }
 
@@ -1054,7 +1083,7 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
   fun runBenchmarkJob(modelId: String, methodName: String, backends: List<BackendType>) = viewModelScope.launch {
     runCatching {
       val dummy = listOf(
-        ExecuTorchInputSpec("input_0", TensorDtype.FLOAT32, listOf(1, 4), rawLittleEndianBytes = NpyCodec.floatsToBytes(floatArrayOf(0.1f, 0.2f, 0.3f, 0.4f)))
+        RuntimeInputSpec("input_0", TensorDtype.FLOAT32, listOf(1, 4), rawLittleEndianBytes = NpyCodec.floatsToBytes(floatArrayOf(0.1f, 0.2f, 0.3f, 0.4f)))
       )
       val job = registry.benchmarkService.launchBenchmarkJob(modelId, methodName, backends, dummy, source = EventSource.UI)
       _statusMessage.value = "Benchmark job ${job.id} queued"
@@ -1097,9 +1126,178 @@ class ExecuLabViewModel(application: Application) : AndroidViewModel(application
 
   fun toggleMcpServer() = viewModelScope.launch {
     if (mcpServerState.value.running) {
+      if (mcpServerState.value.tunnelRunning) {
+        registry.cloudflareTunnelService.stopTunnel()
+      }
       registry.mcpTransport.stop()
     } else {
       registry.mcpTransport.start()
+    }
+  }
+
+  fun startCloudflareTunnel() = viewModelScope.launch(Dispatchers.IO) {
+    runCatching {
+      if (!mcpServerState.value.running) {
+        registry.mcpTransport.start()
+      }
+      val port = mcpServerState.value.port.takeIf { it > 0 } ?: securityPolicy.value.mcpPort
+      registry.cloudflareTunnelService.startQuickTunnel(port)
+    }.onFailure {
+      _lastError.value = it.message
+      _statusMessage.value = "Tunnel failed: ${it.message}"
+    }
+  }
+
+  fun stopCloudflareTunnel() = viewModelScope.launch(Dispatchers.IO) {
+    registry.cloudflareTunnelService.stopTunnel()
+  }
+
+  fun setVulkanEnabled(enabled: Boolean) = viewModelScope.launch(Dispatchers.IO) {
+    registry.runtimePreferences.setVulkanEnabled(enabled, EventSource.UI)
+    reprobeComputeRuntime()
+    _statusMessage.value = if (enabled) {
+      "Vulkan GPU acceleration switched ON (WGPU when supported)"
+    } else {
+      "Vulkan switched OFF -> forcing XNNPACK CPU"
+    }
+  }
+
+  fun reprobeComputeRuntime() = viewModelScope.launch(Dispatchers.IO) {
+    val hw = registry.hardwareService.inspectHardware(EventSource.UI)
+    val vkOn = registry.runtimePreferences.vulkanEnabled.value
+    val probe = BurnNativeBridge.probeRuntime(vkOn)
+    registry.stateRepository.updateRuntimeStatus {
+      it.copy(
+        burnNativeLoaded = probe.nativeLoaded,
+        burnVersion = probe.burnVersion,
+        vulkanEnabled = vkOn,
+        vulkanHardwareSupported = hw.vulkanSupported,
+        vulkanWgpuReady = probe.vulkanWgpuReady,
+        activeBackend = when {
+          vkOn && probe.vulkanWgpuReady -> "Burn Vulkan GPU (WGPU)"
+          probe.nativeLoaded -> "Burn Flex CPU / XNNPACK"
+          vkOn && hw.vulkanSupported -> "Vulkan HW (Native .so missing -> XNNPACK)"
+          else -> "XNNPACK CPU"
+        },
+        lastDiagnosticOutput = probe.detail,
+      )
+    }
+  }
+
+  fun createTextCorpusDataset(name: String, rawTextLines: String, featureDim: Int = 16) =
+    viewModelScope.launch(Dispatchers.IO) {
+      val pid = activeProjectId.value ?: return@launch
+      runCatching {
+        val dim = featureDim.coerceIn(4, 64)
+        val lines = rawTextLines.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        require(lines.isNotEmpty()) { "Enter at least one text line (optional 'label|text')" }
+        val headers = List(dim) { "f$it" } + listOf("raw_text", "label")
+        val rows = lines.map { line ->
+          val (label, text) = if ("|" in line) {
+            val parts = line.split("|", limit = 2)
+            parts[0].trim().ifEmpty { "text" } to parts[1].trim()
+          } else {
+            "text" to line
+          }
+          val vec = MultimodalFeatureExtractor.extractTextFeatures(text, dim)
+          vec.map { "%.5f".format(it) } + listOf(text, label)
+        }
+        val ds = registry.datasetService.createCsvDatasetFromRows(
+          projectId = pid,
+          name = name.trim().ifEmpty { "text_corpus_${lines.size}" },
+          headers = headers,
+          rows = rows,
+          source = EventSource.UI,
+        )
+        _datasetPreview.value = registry.datasetService.previewDataset(ds.id)
+        _statusMessage.value = "Created text corpus '${ds.name}' (${rows.size} rows, ${dim}D features)"
+      }.onFailure {
+        _lastError.value = it.message
+        _statusMessage.value = "Text dataset failed: ${it.message}"
+      }
+    }
+
+  fun importImageDatasetSample(uri: Uri, label: String, datasetName: String, featureDim: Int = 16) =
+    viewModelScope.launch(Dispatchers.IO) {
+      runCatching {
+        val (vec, sizeStr) = MultimodalFeatureExtractor.extractImageFeaturesFromUri(
+          context = getApplication(),
+          uri = uri,
+          featureDim = featureDim,
+        )
+        appendSampleRowInternal(
+          datasetName = datasetName.ifBlank { "vision_samples" },
+          features = vec,
+          label = label.ifBlank { "image" },
+          modality = "image:$sizeStr",
+        )
+        _statusMessage.value = "Extracted image sample ($sizeStr) into '$datasetName'"
+      }.onFailure {
+        _lastError.value = it.message
+        _statusMessage.value = "Image extraction failed: ${it.message}"
+      }
+    }
+
+  fun importVideoDatasetSamples(uri: Uri, label: String, datasetName: String, featureDim: Int = 16) =
+    viewModelScope.launch(Dispatchers.IO) {
+      runCatching {
+        val (_, frames, summary) = MultimodalFeatureExtractor.extractVideoFeaturesFromUri(
+          context = getApplication(),
+          uri = uri,
+          featureDim = featureDim,
+          frameSamples = 6,
+        )
+        require(frames.isNotEmpty()) { "Unable to decode video frames from selected clip" }
+        val targetName = datasetName.ifBlank { "video_frames" }
+        frames.forEach { (tsMs, vec) ->
+          appendSampleRowInternal(
+            datasetName = targetName,
+            features = vec,
+            label = label.ifBlank { "video" },
+            modality = "video@${tsMs}ms",
+          )
+        }
+        _statusMessage.value = "Extracted $summary into '$targetName'"
+      }.onFailure {
+        _lastError.value = it.message
+        _statusMessage.value = "Video extraction failed: ${it.message}"
+      }
+    }
+
+  fun appendLiveStreamSample(datasetName: String, features: FloatArray, label: String, modality: String) =
+    viewModelScope.launch(Dispatchers.IO) {
+      runCatching {
+        appendSampleRowInternal(
+          datasetName = datasetName.ifBlank { "${modality}_stream" },
+          features = features,
+          label = label.ifBlank { modality },
+          modality = modality,
+        )
+      }.onFailure {
+        _lastError.value = it.message
+      }
+    }
+
+  private suspend fun appendSampleRowInternal(
+    datasetName: String,
+    features: FloatArray,
+    label: String,
+    modality: String,
+  ) {
+    val pid = activeProjectId.value ?: throw IllegalStateException("No active project")
+    val headers = List(features.size) { "f$it" } + listOf("modality", "label")
+    val newRow = features.map { "%.5f".format(it) } + listOf(modality, label)
+    val existing = datasets.value.firstOrNull {
+      it.projectId == pid && it.name.equals(datasetName.trim(), ignoreCase = true) && it.format.equals("csv", true)
+    }
+    if (existing != null) {
+      val prev = registry.datasetService.previewDataset(existing.id, offset = 0, limit = 5000)
+      val mergedHeaders = if (prev.headers.size == headers.size) prev.headers else headers
+      val updated = registry.datasetService.updateDatasetRows(existing.id, mergedHeaders, prev.rows + listOf(newRow), EventSource.UI)
+      _datasetPreview.value = registry.datasetService.previewDataset(updated.id)
+    } else {
+      val created = registry.datasetService.createCsvDatasetFromRows(pid, datasetName.trim(), headers, listOf(newRow), EventSource.UI)
+      _datasetPreview.value = registry.datasetService.previewDataset(created.id)
     }
   }
 

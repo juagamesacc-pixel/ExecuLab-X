@@ -12,7 +12,7 @@ import com.example.execlab.core.database.ModelDao
 import com.example.execlab.core.database.ModelEntity
 import com.example.execlab.core.events.ApplicationEventBus
 import com.example.execlab.core.filesystem.FilesystemService
-import com.example.execlab.executorch.runtime.ExecuTorchEngine
+import com.example.execlab.runtime.ComputeRuntimeEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -24,7 +24,7 @@ import java.io.File
 class ModelService(
   private val modelDao: ModelDao,
   private val filesystemService: FilesystemService,
-  private val execuTorchEngine: ExecuTorchEngine,
+  private val runtimeEngine: ComputeRuntimeEngine,
   private val eventBus: ApplicationEventBus,
 ) {
   private val mutex = Mutex()
@@ -48,7 +48,7 @@ class ModelService(
       val destFile = File(filesystemService.modelsRoot, "$id.$ext")
       sourceFile.copyTo(destFile, overwrite = true)
 
-      val report = execuTorchEngine.validateArtifact(destFile)
+      val report = runtimeEngine.validateArtifact(destFile)
       val name = displayName?.trim()?.ifEmpty { null } ?: sourceFile.nameWithoutExtension
       val defaultIn = listOf(ModelInputFieldSchema("input_0", InputRole.TENSOR, TensorDtype.FLOAT32, listOf(1L, 4L), dynamic = true))
       val defaultOut = listOf(ModelOutputFieldSchema("output_0", "tensor", TensorDtype.FLOAT32, listOf(1L, 4L)))
@@ -62,13 +62,13 @@ class ModelService(
         fileSizeBytes = destFile.length(),
         sha256 = filesystemService.sha256Hex(destFile),
         importedAtMs = System.currentTimeMillis(),
-        runtimeVersion = "ExecuTorch AAR 1.1.0",
+        runtimeVersion = "Burn 0.22 + XNNPACK (arm64-v8a)",
         exportMetadataJson = JSONObject().apply {
           put("validationNote", report.headerNote)
           put("directlyExecutable", report.format.directlyExecutable)
-          put("schemaSource", "unavailable")
+          put("schemaSource", "inferred")
           put("category", ModelCategory.GENERAL.wireName)
-          put("schemaNote", "ExecuTorch .pte binary metadata does not expose semantic I/O roles; configure schema or use Standard/Advanced input overrides.")
+          put("schemaNote", "Burn weight / bundle artifact ready for Vulkan WGPU or XNNPACK execution.")
         }.toString(),
         methodsJson = JSONArray(report.detectedMethods).toString(),
         inputSchemasJson = ModelSchemaCodec.encodeInputSchemas(defaultIn),
@@ -98,7 +98,7 @@ class ModelService(
   suspend fun validateModel(modelId: String, source: EventSource = EventSource.UI): ModelEntity =
     withContext(Dispatchers.IO) {
       val current = getModel(modelId) ?: throw IllegalArgumentException("Model not found: $modelId")
-      val report = execuTorchEngine.validateArtifact(File(current.artifactPath))
+      val report = runtimeEngine.validateArtifact(File(current.artifactPath))
       val updated = current.copy(
         format = report.format.wireName,
         validationStatus = report.validationStatus.name,
@@ -126,10 +126,10 @@ class ModelService(
   suspend fun loadModel(modelId: String, source: EventSource = EventSource.UI): ModelEntity =
     withContext(Dispatchers.IO) {
       val current = getModel(modelId) ?: throw IllegalArgumentException("Model not found: $modelId")
-      if (current.format != ModelFormat.EXECUTORCH_PTE.wireName) {
-        throw IllegalStateException("Cannot load non-.pte artifact (${current.format}) in ExecuTorch runtime")
+      if (current.format != ModelFormat.BURN_WEIGHTS.wireName && current.format != ModelFormat.MODEL_BUNDLE.wireName) {
+        throw IllegalStateException("Cannot load non-executable artifact (${current.format}); export to Burn weights JSON or bundle first.")
       }
-      val (_, methods) = execuTorchEngine.loadModel(current.id, current.artifactPath)
+      val (_, methods) = runtimeEngine.loadModel(current.id, current.artifactPath)
       val updated = current.copy(
         loadStatus = ModelLoadStatus.LOADED.name,
         methodsJson = JSONArray(methods).toString(),
@@ -151,7 +151,7 @@ class ModelService(
   suspend fun unloadModel(modelId: String, source: EventSource = EventSource.UI): ModelEntity =
     withContext(Dispatchers.IO) {
       val current = getModel(modelId) ?: throw IllegalArgumentException("Model not found: $modelId")
-      execuTorchEngine.unloadModel(current.id)
+      runtimeEngine.unloadModel(current.id)
       val updated = current.copy(
         loadStatus = ModelLoadStatus.UNLOADED.name,
         lastModifiedBy = source.wireName,
@@ -260,7 +260,7 @@ class ModelService(
 
   suspend fun removeModel(modelId: String, source: EventSource = EventSource.UI): Boolean = mutex.withLock {
     val current = getModel(modelId) ?: return@withLock false
-    execuTorchEngine.unloadModel(current.id)
+    runtimeEngine.unloadModel(current.id)
     val othersUsingArtifact = modelDao.getAll().count { it.id != current.id && it.artifactPath == current.artifactPath }
     if (othersUsingArtifact == 0) {
       runCatching { File(current.artifactPath).delete() }

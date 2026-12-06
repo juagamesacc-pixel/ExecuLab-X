@@ -11,7 +11,6 @@ import com.example.execlab.core.jobmanager.JobService
 import com.example.execlab.core.permissions.SecurityService
 import com.example.execlab.data.repositories.AppStateRepository
 import com.example.execlab.executorch.hardware.HardwareService
-import com.example.execlab.executorch.runtime.ExecuTorchEngine
 import com.example.execlab.feature.datasets.DatasetService
 import com.example.execlab.feature.experiments.ExperimentService
 import com.example.execlab.mcp.prompts.McpPromptProvider
@@ -22,6 +21,7 @@ import com.example.execlab.mcp.tools.McpModelAndLabTools
 import com.example.execlab.mcp.tools.McpTrainingTools
 import com.example.execlab.mcp.tools.McpWorkspaceAndPythonTools
 import com.example.execlab.mcp.transport.McpHttpTransport
+import com.example.execlab.mcp.tunnel.CloudflareTunnelService
 import com.example.execlab.model.benchmarking.BenchmarkService
 import com.example.execlab.model.inference.InferenceService
 import com.example.execlab.model.registry.ModelService
@@ -30,6 +30,9 @@ import com.example.execlab.python.bridge.PythonBridge
 import com.example.execlab.python.runtime.ChaquopyPythonEngine
 import com.example.execlab.python.runtime.PythonExecutionMode
 import com.example.execlab.python.runtime.PythonExecutionRequest
+import com.example.execlab.runtime.BurnNativeBridge
+import com.example.execlab.runtime.ComputeRuntimeEngine
+import com.example.execlab.runtime.RuntimePreferences
 import com.example.execlab.training.ModelExportService
 import com.example.execlab.training.TrainingService
 import kotlinx.coroutines.CoroutineScope
@@ -74,12 +77,13 @@ class ApplicationServiceRegistry(
   val jobService = JobService(appContext, database.jobDao(), eventBus)
   val projectService = ProjectService(database.projectDao(), filesystemService, stateRepository, eventBus)
 
-  val execuTorchEngine = ExecuTorchEngine()
+  val runtimePreferences = RuntimePreferences(appContext, eventBus)
+  val runtimeEngine = ComputeRuntimeEngine(runtimePreferences)
   val hardwareService = HardwareService(appContext, eventBus)
   val tensorService = TensorService(database.tensorDao(), filesystemService, eventBus)
-  val modelService = ModelService(database.modelDao(), filesystemService, execuTorchEngine, eventBus)
-  val inferenceService = InferenceService(modelService, execuTorchEngine, tensorService, jobService, stateRepository, eventBus)
-  val benchmarkService = BenchmarkService(database.benchmarkDao(), modelService, execuTorchEngine, hardwareService, jobService, eventBus)
+  val modelService = ModelService(database.modelDao(), filesystemService, runtimeEngine, eventBus)
+  val inferenceService = InferenceService(modelService, runtimeEngine, tensorService, jobService, stateRepository, eventBus)
+  val benchmarkService = BenchmarkService(database.benchmarkDao(), modelService, runtimeEngine, hardwareService, jobService, eventBus)
   val datasetService = DatasetService(database.datasetDao(), filesystemService, eventBus)
   val experimentService = ExperimentService(database.experimentDao(), database.workflowDao(), filesystemService, jobService, eventBus)
 
@@ -91,6 +95,7 @@ class ApplicationServiceRegistry(
     filesystemService = filesystemService,
     jobService = jobService,
     eventBus = eventBus,
+    runtimePreferences = runtimePreferences,
   )
 
   val modelExportService = ModelExportService(
@@ -99,6 +104,7 @@ class ApplicationServiceRegistry(
     modelService = modelService,
     filesystemService = filesystemService,
     eventBus = eventBus,
+    runtimePreferences = runtimePreferences,
   )
 
   val pythonBridge = PythonBridge(
@@ -194,11 +200,18 @@ class ApplicationServiceRegistry(
     eventBus = eventBus,
   )
 
+  val cloudflareTunnelService = CloudflareTunnelService(
+    context = appContext,
+    stateRepository = stateRepository,
+    eventBus = eventBus,
+  )
+
   val mcpTransport = McpHttpTransport(
     mcpServer = mcpServer,
     securityService = securityService,
     stateRepository = stateRepository,
     eventBus = eventBus,
+    tunnelActiveProvider = { cloudflareTunnelService.isRunning() },
   )
 
   init {
@@ -211,10 +224,25 @@ class ApplicationServiceRegistry(
     if (!initialized.compareAndSet(false, true)) return
     appScope.launch {
       projectService.ensureDefaultProject()
-      runCatching { hardwareService.inspectHardware(EventSource.SYSTEM) }
-      runCatching {
-        stateRepository.updateRuntimeStatus { it.copy(executorchReady = true) }
+      val hw = runCatching { hardwareService.inspectHardware(EventSource.SYSTEM) }.getOrNull()
+      val probe = runCatching { BurnNativeBridge.probeRuntime(preferVulkan = runtimePreferences.vulkanEnabled.value) }.getOrNull()
+      val vkOn = runtimePreferences.vulkanEnabled.value
+      val backendLabel = when {
+        vkOn && probe?.vulkanWgpuReady == true -> "Burn Vulkan GPU (WGPU)"
+        vkOn && hw?.vulkanSupported == true && BurnNativeBridge.isNativeLoaded -> "Burn Vulkan GPU"
+        else -> "XNNPACK / Burn Flex CPU"
       }
+      stateRepository.updateRuntimeStatus {
+        it.copy(
+          burnNativeLoaded = BurnNativeBridge.isNativeLoaded,
+          burnVersion = probe?.burnVersion ?: "0.22",
+          vulkanEnabled = vkOn,
+          vulkanHardwareSupported = hw?.vulkanSupported ?: false,
+          vulkanWgpuReady = probe?.vulkanWgpuReady ?: false,
+          activeBackend = backendLabel,
+        )
+      }
+      runCatching { cloudflareTunnelService.refreshAvailability() }
       runCatching { pythonEngine.runStartupDiagnostics() }
       runCatching { mcpTransport.start() }
     }

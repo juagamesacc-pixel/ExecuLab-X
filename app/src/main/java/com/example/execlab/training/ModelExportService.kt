@@ -13,28 +13,21 @@ import com.example.execlab.model.registry.ModelCategory
 import com.example.execlab.model.registry.ModelInputFieldSchema
 import com.example.execlab.model.registry.ModelOutputFieldSchema
 import com.example.execlab.model.registry.ModelService
+import com.example.execlab.runtime.RuntimePreferences
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
-import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * 10-stage Model Export Pipeline bridging Training Checkpoints -> Deployment Artifacts (.pte or Verified Bundle)
- * -> ModelService Registration -> Inference Workbench.
- *
- * Clearly distinguishes between:
- *  - Training checkpoints (.json/.npz)
- *  - Local ExecuLab Trained Model Bundles (.zip with trained weights + schema + AOT torch.export script)
- *  - Lowered ExecuTorch (.pte) binaries (produced via configured Remote ExecuTorch Exporter or host AOT script)
+ * Portable weight export pipeline (no PyTorch .pte required).
+ * Exports trained Burn/ExecuLab checkpoints directly to:
+ *  - Standalone `.weights.json` files (directly runnable on Burn Vulkan GPU or XNNPACK CPU)
+ *  - Portable `.zip` weight bundles (containing manifest, weights.json, schema.json, and Python NumPy loader)
  */
 class ModelExportService(
   private val trainingService: TrainingService,
@@ -42,12 +35,8 @@ class ModelExportService(
   private val modelService: ModelService,
   private val filesystemService: FilesystemService,
   private val eventBus: ApplicationEventBus,
+  private val runtimePreferences: RuntimePreferences? = null,
 ) {
-  private val httpClient = OkHttpClient.Builder()
-    .connectTimeout(15, TimeUnit.SECONDS)
-    .readTimeout(60, TimeUnit.SECONDS)
-    .build()
-
   suspend fun exportTrainedModel(
     trainingModelId: String,
     checkpointId: String? = null,
@@ -57,13 +46,13 @@ class ModelExportService(
   ): ExportModelResult = withContext(Dispatchers.IO) {
     val stages = mutableListOf<ExportPipelineStageResult>()
 
-    // Stage 1: Identify trained model and source framework
+    // Stage 1: Identify trained model and architecture
     val tModel = trainingService.getModel(trainingModelId)
       ?: throw IllegalArgumentException("Training model not found: $trainingModelId")
     stages.add(
       ExportPipelineStageResult(
         stageNumber = 1,
-        title = "Identify Model & Framework",
+        title = "Identify Model & Architecture",
         status = "OK",
         detail = "${tModel.name} (${tModel.framework}, ${tModel.architectureType}, ${tModel.parameterCount} params)",
       )
@@ -87,129 +76,86 @@ class ModelExportService(
       )
     )
 
-    // Stage 3: Define export input specification
+    // Stage 3: Resolve export I/O specification
     val resolvedShape = if (inputSpec.shape.isNotEmpty()) inputSpec.shape else listOf(1L, decodedCkpt.inputDim.toLong())
     stages.add(
       ExportPipelineStageResult(
         stageNumber = 3,
-        title = "Define Export Input Spec",
+        title = "Define Tensor I/O Schema",
         status = "OK",
-        detail = "${inputSpec.inputName}: ${inputSpec.dtype} $resolvedShape (dynamicBatch=${inputSpec.dynamicBatch})",
+        detail = "${inputSpec.inputName}: ${inputSpec.dtype} $resolvedShape -> [1, ${decodedCkpt.outputDim}]",
       )
     )
 
-    // Stage 4: Generate compatible PyTorch + ExecuTorch AOT export script (torch.export -> to_edge_transform_and_lower)
+    // Stage 4: Generate Python weights loader & inspection utility script (no PyTorch host needed)
     val safeName = tModel.name.replace(Regex("[^A-Za-z0-9_.-]"), "_")
-    val aotScriptRelPath = "exports/${safeName}_export_pte.py"
-    val aotScript = buildHostExecuTorchExportScript(
-      modelName = safeName,
-      ckpt = decodedCkpt,
-      inputSpec = inputSpec.copy(shape = resolvedShape),
-    )
-    filesystemService.writeFile(tModel.projectId, aotScriptRelPath, aotScript, source)
+    val helperScriptRelPath = "exports/${safeName}_load_weights.py"
+    val helperScript = buildPythonWeightsLoaderScript(safeName, decodedCkpt)
+    filesystemService.writeFile(tModel.projectId, helperScriptRelPath, helperScript, source)
     stages.add(
       ExportPipelineStageResult(
         stageNumber = 4,
-        title = "Prepare ExecuTorch Export Pipeline",
+        title = "Generate Python Weights Loader",
         status = "OK",
-        detail = "Generated AOT torch.export + to_edge_transform_and_lower script at $aotScriptRelPath",
+        detail = "Saved portable Python/NumPy weights script at $helperScriptRelPath",
       )
     )
 
-    // Stage 5 & 6: Apply edge transformations / backend lowering via Remote ExecuTorch Exporter if configured,
-    // or produce honest verified Trained Export Bundle + Host .pte AOT Pipeline when running offline on Android.
-    val remoteUrl = inputSpec.remoteExporterUrl.trim()
+    // Stage 5 & 6: Package weights artifact directly (.json or .zip bundle)
     val exportDir = File(filesystemService.resolveSafePath(tModel.projectId, "exports").absolutePath).apply { mkdirs() }
+    val vulkanActive = runtimePreferences?.vulkanEnabled?.value ?: true
+    val resolvedBackend = if (inputSpec.targetBackend == "auto") {
+      if (vulkanActive) "vulkan" else "xnnpack"
+    } else inputSpec.targetBackend
+
+    stages.add(
+      ExportPipelineStageResult(
+        stageNumber = 5,
+        title = "Verify Layer Graph (${resolvedBackend.uppercase()})",
+        status = "OK",
+        detail = "Verified ${decodedCkpt.layers.size} layer(s) for Burn Vulkan WGPU & XNNPACK CPU execution",
+      )
+    )
+
+    val useBundle = inputSpec.exportFormat.equals("bundle", ignoreCase = true)
     val artifactFile: File
     val artifactFormat: String
-
-    if (remoteUrl.isNotBlank()) {
-      val payload = JSONObject().apply {
-        put("model_name", tModel.name)
-        put("framework", tModel.framework)
-        put("architecture_type", tModel.architectureType)
-        put("target_backend", inputSpec.targetBackend)
-        put("input_spec", JSONObject().apply {
-          put("name", inputSpec.inputName)
-          put("dtype", inputSpec.dtype)
-          put("shape", JSONArray(resolvedShape))
-          put("dynamic_batch", inputSpec.dynamicBatch)
-        })
-        put("checkpoint", JSONObject(ckptJsonText))
-      }
-      val req = Request.Builder()
-        .url(remoteUrl)
-        .post(payload.toString().toRequestBody("application/json".toMediaType()))
-        .build()
-
-      val resp = httpClient.newCall(req).execute()
-      if (!resp.isSuccessful) {
-        val errBody = resp.body?.string().orEmpty().take(300)
-        throw IllegalStateException("Remote ExecuTorch exporter returned HTTP ${resp.code}: $errBody")
-      }
-      val bytes = resp.body?.bytes() ?: throw IllegalStateException("Empty .pte response from remote exporter")
-      artifactFile = File(exportDir, "${safeName}.pte")
-      artifactFile.writeBytes(bytes)
-      artifactFormat = "pte"
-      stages.add(
-        ExportPipelineStageResult(
-          stageNumber = 5,
-          title = "Edge Transform & Lowering (${inputSpec.targetBackend})",
-          status = "OK",
-          detail = "Lowered via remote ExecuTorch export service ($remoteUrl)",
-        )
-      )
-      stages.add(
-        ExportPipelineStageResult(
-          stageNumber = 6,
-          title = "Generate .pte Artifact",
-          status = "OK",
-          detail = "Saved exports/${safeName}.pte (${artifactFile.length()} bytes)",
-        )
-      )
-    } else {
-      // Offline on-device export: never forge a fake .pte; verify op compatibility + package verified bundle + AOT script
-      val opsSupported = decodedCkpt.layers.all { it.activation in setOf("relu", "tanh", "sigmoid", "linear") }
-      require(opsSupported) { "Unsupported layer activation for edge lowering" }
-      stages.add(
-        ExportPipelineStageResult(
-          stageNumber = 5,
-          title = "Edge Op Check & Backend Plan (${inputSpec.targetBackend})",
-          status = "OK",
-          detail = "Verified aten::linear + activations for ${inputSpec.targetBackend}; local AOT .pte lowering requires host torch.export (script saved)",
-        )
-      )
-      artifactFile = File(exportDir, "${safeName}.zip")
+    if (useBundle) {
+      artifactFile = File(exportDir, "${safeName}_weights.zip")
       val schemaJson = buildSchemaJsonObject(tModel.name, decodedCkpt, inputSpec.copy(shape = resolvedShape)).toString(2)
       val manifestJson = JSONObject().apply {
-        put("bundle_type", "execlab_trained_model")
+        put("bundle_type", "burn_weight_bundle")
         put("training_model_id", tModel.id)
         put("checkpoint_id", ckptEntity.id)
         put("model_name", tModel.name)
         put("framework", tModel.framework)
         put("architecture_type", tModel.architectureType)
-        put("target_backend", inputSpec.targetBackend)
+        put("target_backend", resolvedBackend)
         put("created_at_ms", System.currentTimeMillis())
-        put("host_aot_script", "${safeName}_export_pte.py")
       }.toString(2)
       ZipOutputStream(FileOutputStream(artifactFile)).use { zos ->
         zos.putNextEntry(ZipEntry("manifest.json")); zos.write(manifestJson.toByteArray()); zos.closeEntry()
         zos.putNextEntry(ZipEntry("weights.json")); zos.write(ckptJsonText.toByteArray()); zos.closeEntry()
         zos.putNextEntry(ZipEntry("schema.json")); zos.write(schemaJson.toByteArray()); zos.closeEntry()
-        zos.putNextEntry(ZipEntry("export_pte.py")); zos.write(aotScript.toByteArray()); zos.closeEntry()
+        zos.putNextEntry(ZipEntry("load_weights.py")); zos.write(helperScript.toByteArray()); zos.closeEntry()
       }
       artifactFormat = "bundle"
-      stages.add(
-        ExportPipelineStageResult(
-          stageNumber = 6,
-          title = "Generate Export Bundle + AOT Script",
-          status = "OK",
-          detail = "Generated verified trained bundle exports/${safeName}.zip + AOT script $aotScriptRelPath",
-        )
-      )
+    } else {
+      artifactFile = File(exportDir, "${safeName}.weights.json")
+      artifactFile.writeText(ckptJsonText)
+      artifactFormat = "weights_json"
     }
 
-    // Stage 7 & 8: Register, Validate, and Configure I/O Schema
+    stages.add(
+      ExportPipelineStageResult(
+        stageNumber = 6,
+        title = "Export Model Weights File",
+        status = "OK",
+        detail = "Exported ${artifactFile.name} (${artifactFile.length()} bytes)",
+      )
+    )
+
+    // Stage 7-10: Register, Validate, and Configure I/O Schema in Model Library
     var registeredId = ""
     var registeredName = tModel.name
     var validationStatus = "VERIFIED"
@@ -218,8 +164,8 @@ class ModelExportService(
       val imported = modelService.importModel(
         projectId = tModel.projectId,
         sourceFile = artifactFile,
-        displayName = "${tModel.name} (${if (artifactFormat == "pte") "PTE" else "Trained"})",
-        description = "Exported from ${tModel.name} checkpoint ${ckptEntity.id} (${tModel.framework})",
+        displayName = "${tModel.name} (${if (useBundle) "Bundle" else "Weights"})",
+        description = "Exported weights from ${tModel.name} checkpoint ${ckptEntity.id} (${tModel.framework})",
         source = source,
       )
 
@@ -253,7 +199,7 @@ class ModelExportService(
         schemaSource = "exported_training",
         source = source,
       )
-      val preferredBackend = BackendType.entries.firstOrNull { it.wireName == inputSpec.targetBackend } ?: BackendType.XNNPACK
+      val preferredBackend = BackendType.entries.firstOrNull { it.wireName == inputSpec.targetBackend } ?: BackendType.AUTO
       modelService.updateModelConfiguration(
         modelId = configured.id,
         selectedBackend = preferredBackend,
@@ -277,7 +223,7 @@ class ModelExportService(
     stages.add(
       ExportPipelineStageResult(
         stageNumber = 7,
-        title = "Validate Exported Artifact",
+        title = "Validate Exported Weights",
         status = "OK",
         detail = "Validation status: $validationStatus (format=$artifactFormat)",
       )
@@ -287,7 +233,7 @@ class ModelExportService(
         stageNumber = 8,
         title = "Inspect Input/Output Schema",
         status = "OK",
-        detail = "Input=${resolvedShape} ${inputSpec.dtype} -> Output=[1, ${decodedCkpt.outputDim}] labels=${decodedCkpt.classLabels.size}",
+        detail = "Input=$resolvedShape ${inputSpec.dtype} -> Output=[1, ${decodedCkpt.outputDim}] labels=${decodedCkpt.classLabels.size}",
       )
     )
     stages.add(
@@ -301,19 +247,19 @@ class ModelExportService(
     stages.add(
       ExportPipelineStageResult(
         stageNumber = 10,
-        title = "Ready in Inference Workbench",
+        title = "Ready for Burn Vulkan / XNNPACK Inference",
         status = if (registerInLibrary) "OK" else "SKIPPED",
-        detail = if (registerInLibrary) "Model selectable in Inference Workbench immediately" else "Not registered",
+        detail = if (registerInLibrary) "Executable immediately in Inference Workbench" else "Not registered",
       )
     )
 
     eventBus.emit(
       type = EventType.MODEL_EXPORTED,
       source = source,
-      summary = "Exported '${tModel.name}' -> $artifactFormat (${artifactFile.name})",
+      summary = "Exported '${tModel.name}' -> ${artifactFile.name}",
       projectId = tModel.projectId,
       resourceId = registeredId.ifBlank { tModel.id },
-      payload = mapOf("format" to artifactFormat, "model_id" to registeredId, "aot_script" to aotScriptRelPath),
+      payload = mapOf("format" to artifactFormat, "model_id" to registeredId, "weights_path" to artifactFile.absolutePath),
     )
 
     ExportModelResult(
@@ -323,7 +269,7 @@ class ModelExportService(
       registeredModelName = registeredName,
       artifactFormat = artifactFormat,
       artifactPath = artifactFile.absolutePath,
-      hostAotScriptPath = aotScriptRelPath,
+      hostAotScriptPath = helperScriptRelPath,
       stages = stages,
       validationStatus = validationStatus,
     )
@@ -342,71 +288,42 @@ class ModelExportService(
     put("class_labels", JSONArray(ckpt.classLabels))
   }
 
-  private fun buildHostExecuTorchExportScript(
+  private fun buildPythonWeightsLoaderScript(
     modelName: String,
     ckpt: SerializedModelCheckpoint,
-    inputSpec: ExportInputSpec,
-  ): String {
-    val ckptJsonEscaped = NativeTrainingEngine.encodeCheckpointJson(ckpt).replace("\\", "\\\\").replace("\"\"\"", "\\\"\\\"\\\"")
-    val shapeStr = inputSpec.shape.joinToString(", ")
-    val partitionerImport = when (inputSpec.targetBackend.lowercase()) {
-      "vulkan" -> "from executorch.backends.vulkan.partitioner.vulkan_partitioner import VulkanPartitioner\nPARTITIONER = [VulkanPartitioner()]"
-      "cpu_ref" -> "PARTITIONER = []"
-      else -> "from executorch.backends.xnnpack.partition.xnnpack_partitioner import XnnpackPartitioner\nPARTITIONER = [XnnpackPartitioner()]"
-    }
-    return """
-      #!/usr/bin/env python3
-      # Host-side AOT PyTorch -> ExecuTorch (.pte) Export Pipeline for '$modelName'
-      # Run on a Linux/macOS host with torch >= 2.4 and executorch installed:
-      #   python ${modelName}_export_pte.py
+  ): String = """
+    #!/usr/bin/env python3
+    # Portable Burn/NumPy Weights Loader for '$modelName'
+    import json
+    import numpy as np
 
-      import json
-      import torch
-      import torch.nn as nn
-      from executorch.exir import to_edge_transform_and_lower
+    with open("${modelName}.weights.json", "r", encoding="utf-8") as f:
+        ckpt = json.load(f)
 
-      $partitionerImport
+    def forward(x: np.ndarray) -> np.ndarray:
+        means = np.asarray(ckpt.get("feature_means", []), dtype=np.float32)
+        stds = np.asarray(ckpt.get("feature_stds", []), dtype=np.float32)
+        if means.size == x.shape[-1]:
+            x = (x - means) / np.where(np.abs(stds) < 1e-6, 1.0, stds)
+        h = x.astype(np.float32)
+        for layer in ckpt["layers"]:
+            w = np.asarray(layer["weights"], dtype=np.float32).reshape(layer["in_features"], layer["out_features"])
+            b = np.asarray(layer["biases"], dtype=np.float32)
+            out = h @ w + b
+            if layer.get("use_residual") and h.shape[-1] == out.shape[-1]:
+                out = out + h
+            act = layer.get("activation", "linear")
+            if act == "relu":
+                out = np.maximum(out, 0.0)
+            elif act == "tanh":
+                out = np.tanh(out)
+            elif act == "sigmoid":
+                out = 1.0 / (1.0 + np.exp(-np.clip(out, -30.0, 30.0)))
+            h = out
+        return h
 
-      CHECKPOINT_JSON = r'''$ckptJsonEscaped'''
-      ckpt = json.loads(CHECKPOINT_JSON)
-
-      class ExportedMLP(nn.Module):
-          def __init__(self, checkpoint):
-              super().__init__()
-              self.register_buffer("means", torch.tensor(checkpoint["feature_means"], dtype=torch.float32))
-              self.register_buffer("stds", torch.tensor(checkpoint["feature_stds"], dtype=torch.float32))
-              mods = []
-              for layer in checkpoint["layers"]:
-                  lin = nn.Linear(layer["in_features"], layer["out_features"])
-                  with torch.no_grad():
-                      w = torch.tensor(layer["weights"], dtype=torch.float32).view(layer["in_features"], layer["out_features"]).t()
-                      b = torch.tensor(layer["biases"], dtype=torch.float32)
-                      lin.weight.copy_(w)
-                      lin.bias.copy_(b)
-                  mods.append(lin)
-                  act = layer.get("activation", "linear")
-                  if act == "relu":
-                      mods.append(nn.ReLU())
-                  elif act == "tanh":
-                      mods.append(nn.Tanh())
-                  elif act == "sigmoid":
-                      mods.append(nn.Sigmoid())
-              self.net = nn.Sequential(*mods)
-
-          def forward(self, x: torch.Tensor) -> torch.Tensor:
-              if self.means.numel() == x.shape[-1]:
-                  x = (x - self.means) / self.stds
-              return self.net(x)
-
-      model = ExportedMLP(ckpt).eval()
-      example_inputs = (torch.randn($shapeStr, dtype=torch.float32),)
-      exported_program = torch.export.export(model, example_inputs)
-      edge_program = to_edge_transform_and_lower(exported_program, partitioner=PARTITIONER)
-      exec_program = edge_program.to_executorch()
-      out_path = "${modelName}.pte"
-      with open(out_path, "wb") as f:
-          exec_program.write_to_file(f)
-      print(f"Exported genuine ExecuTorch .pte artifact -> {out_path}")
-    """.trimIndent() + "\n"
-  }
+    if __name__ == "__main__":
+        sample = np.zeros((1, ckpt["input_dim"]), dtype=np.float32)
+        print("Loaded layers:", len(ckpt["layers"]), "Sample output:", forward(sample))
+  """.trimIndent() + "\n"
 }

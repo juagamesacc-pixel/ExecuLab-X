@@ -577,9 +577,10 @@ class FilesystemService(
     "md" -> "text/markdown"
     "txt" -> "text/plain"
     "npy", "npz" -> "application/x-numpy"
-    "pte" -> "application/x-executorch-pte"
     "png" -> "image/png"
     "jpg", "jpeg" -> "image/jpeg"
+    "mp4", "mkv", "webm" -> "video/mp4"
+    "wav", "m4a", "ogg" -> "audio/wav"
     "zip" -> "application/zip"
     else -> "application/octet-stream"
   }

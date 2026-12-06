@@ -28,7 +28,7 @@ class ProjectService(
     }
     return createProject(
       name = "Default AI Lab",
-      description = "Starter ExecuLab X workspace with NumPy diagnostics, tensor workflow, and ExecuTorch bridge examples.",
+      description = "Starter ExecuLab X workspace with NumPy diagnostics, tensor workflow, and Burn/XNNPACK compute examples.",
       source = EventSource.SYSTEM,
       seedTemplates = true,
     )
@@ -256,8 +256,8 @@ if models:
 This workspace is synchronized live across:
 - Jetpack Compose UI
 - Chaquopy Embedded Python (with NumPy & `execlab` SDK)
-- ExecuTorch Runtime
-- Live MCP Control Plane
+- Rust Burn (Vulkan GPU / Flex CPU) & XNNPACK Compute Runtime
+- Live MCP Control Plane + Cloudflare Quick Tunnel
 """.trimIndent(),
       source = source,
     )

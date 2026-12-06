@@ -13,9 +13,9 @@ import com.example.execlab.core.database.JobEntity
 import com.example.execlab.core.events.ApplicationEventBus
 import com.example.execlab.core.jobmanager.JobService
 import com.example.execlab.executorch.hardware.HardwareService
-import com.example.execlab.executorch.runtime.ExecuTorchEngine
-import com.example.execlab.executorch.runtime.ExecuTorchInputSpec
 import com.example.execlab.model.registry.ModelService
+import com.example.execlab.runtime.ComputeRuntimeEngine
+import com.example.execlab.runtime.RuntimeInputSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -24,7 +24,7 @@ import org.json.JSONObject
 class BenchmarkService(
   private val benchmarkDao: BenchmarkDao,
   private val modelService: ModelService,
-  private val execuTorchEngine: ExecuTorchEngine,
+  private val runtimeEngine: ComputeRuntimeEngine,
   private val hardwareService: HardwareService,
   private val jobService: JobService,
   private val eventBus: ApplicationEventBus,
@@ -32,20 +32,20 @@ class BenchmarkService(
   suspend fun runBenchmark(
     modelId: String,
     methodName: String = "forward",
-    requestedBackend: BackendType = BackendType.XNNPACK,
-    inputs: List<ExecuTorchInputSpec>,
+    requestedBackend: BackendType = BackendType.AUTO,
+    inputs: List<RuntimeInputSpec>,
     warmupRuns: Int = 3,
     measuredRuns: Int = 20,
     source: EventSource = EventSource.UI,
   ): BenchmarkEntity = withContext(Dispatchers.IO) {
     val model = modelService.getModel(modelId) ?: throw IllegalArgumentException("Model not found: $modelId")
-    require(model.format == ModelFormat.EXECUTORCH_PTE.wireName) {
-      "Cannot benchmark non-.pte artifact (${model.format})"
+    require(model.format == ModelFormat.BURN_WEIGHTS.wireName || model.format == ModelFormat.MODEL_BUNDLE.wireName) {
+      "Cannot benchmark non-executable artifact (${model.format})"
     }
 
     val startThermal = hardwareService.readThermals().firstOrNull()?.celsius
     repeat(warmupRuns.coerceAtLeast(0)) {
-      execuTorchEngine.execute(model.id, model.artifactPath, methodName, requestedBackend, inputs)
+      runtimeEngine.execute(model.id, model.artifactPath, methodName, requestedBackend, inputs)
     }
 
     val latencies = mutableListOf<Double>()
@@ -55,11 +55,11 @@ class BenchmarkService(
 
     val runs = measuredRuns.coerceIn(1, 500)
     for (i in 0 until runs) {
-      val report = execuTorchEngine.execute(model.id, model.artifactPath, methodName, requestedBackend, inputs)
+      val report = runtimeEngine.execute(model.id, model.artifactPath, methodName, requestedBackend, inputs)
       latencies.add(report.latencyMs)
       actualBackend = report.actualBackend
       fallbackOccurred = report.cpuFallback
-      val pss = Debug.getPss() / 1024.0
+      val pss = runCatching { Debug.getPss() / 1024.0 }.getOrDefault(0.0)
       if (pss > peakMem) peakMem = pss
     }
 
@@ -95,7 +95,7 @@ class BenchmarkService(
     eventBus.emit(
       type = EventType.BENCHMARK_COMPLETED,
       source = source,
-      summary = "Benchmark '${model.name}': median=${"%.2f".format(median)} ms (${actualBackend})",
+      summary = "Benchmark '${model.name}': median=${"%.2f".format(median)} ms ($actualBackend)",
       projectId = model.projectId,
       resourceId = entity.id,
       payload = mapOf(
@@ -111,7 +111,7 @@ class BenchmarkService(
     modelId: String,
     methodName: String,
     backends: List<BackendType>,
-    inputs: List<ExecuTorchInputSpec>,
+    inputs: List<RuntimeInputSpec>,
     warmupRuns: Int = 3,
     measuredRuns: Int = 15,
     source: EventSource = EventSource.UI,

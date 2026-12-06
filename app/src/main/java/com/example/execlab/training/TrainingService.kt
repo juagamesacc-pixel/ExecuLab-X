@@ -15,6 +15,8 @@ import com.example.execlab.core.events.ApplicationEventBus
 import com.example.execlab.core.filesystem.FilesystemService
 import com.example.execlab.core.jobmanager.JobService
 import com.example.execlab.feature.datasets.DatasetService
+import com.example.execlab.runtime.BurnNativeBridge
+import com.example.execlab.runtime.RuntimePreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +40,7 @@ class TrainingService(
   private val filesystemService: FilesystemService,
   private val jobService: JobService,
   private val eventBus: ApplicationEventBus,
+  private val runtimePreferences: RuntimePreferences? = null,
 ) {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val stopFlags = ConcurrentHashMap<String, AtomicBoolean>()
@@ -436,6 +439,111 @@ class TrainingService(
         appendLog("[Resource Warning] Parameter count $totalParams exceeds mobile recommendation (${NativeTrainingEngine.MAX_RECOMMENDED_PARAMS_MOBILE}).")
       }
 
+      val preferVulkan = runtimePreferences?.vulkanEnabled?.value ?: true
+      if (BurnNativeBridge.isNativeLoaded && resumeFromCheckpointId.isNullOrBlank()) {
+        val reqObj = JSONObject().apply {
+          put("model_name", model.name)
+          put("architecture_type", model.architectureType)
+          put("input_dim", featureColumns.size)
+          put("output_dim", expectedOut)
+          put("loss_function", hyperparams.lossFunction)
+          put("optimizer", hyperparams.optimizer)
+          put("epochs", hyperparams.epochs)
+          put("batch_size", hyperparams.batchSize)
+          put("learning_rate", hyperparams.learningRate)
+          put("layers", JSONArray(TrainingJsonCodec.encodeLayers(alignedLayers)))
+          put("train_x", JSONArray(split.trainX.map { row -> JSONArray(row.toList()) }))
+          put("train_y", JSONArray(split.trainY.toList()))
+          put("val_x", JSONArray(split.valX.map { row -> JSONArray(row.toList()) }))
+          put("val_y", JSONArray(split.valY.toList()))
+          put("feature_means", JSONArray(split.featureMeans.toList()))
+          put("feature_stds", JSONArray(split.featureStds.toList()))
+          put("class_labels", JSONArray(split.classLabels))
+        }
+        appendLog("[Burn Native] Launching Rust Burn 0.22 training (preferVulkan=$preferVulkan, ${alignedLayers.size} layers)...")
+        val burnResp = BurnNativeBridge.trainModelJson(reqObj.toString(), preferVulkan)
+        if (burnResp != null && burnResp.optBoolean("ok", false)) {
+          val actualBackend = burnResp.optString("actual_backend", "Burn Runtime")
+          val metricsArr = burnResp.optJSONArray("metrics_history") ?: JSONArray()
+          val hist = List(metricsArr.length()) { idx ->
+            val mo = metricsArr.getJSONObject(idx)
+            EpochMetricPoint(
+              epoch = mo.optInt("epoch", idx + 1),
+              trainLoss = mo.optDouble("train_loss", 0.0),
+              valLoss = mo.optDouble("val_loss", 0.0),
+              trainAccuracy = mo.optDouble("train_acc", 0.0),
+              valAccuracy = mo.optDouble("val_acc", 0.0),
+              lr = hyperparams.learningRate,
+              durationMs = mo.optLong("duration_ms", 1L),
+            )
+          }
+          val ckptObj = burnResp.optJSONObject("checkpoint")
+          if (ckptObj != null) {
+            val decoded = NativeTrainingEngine.decodeCheckpointJson(ckptObj.toString()).copy(epoch = hyperparams.epochs)
+            activeWeightsCache[model.id] = decoded
+            val lastPt = hist.lastOrNull()
+            val ckpt = persistCheckpointInternal(
+              projectId = model.projectId,
+              model = model,
+              jobId = jobId,
+              ckptState = decoded,
+              trainLoss = lastPt?.trainLoss ?: 0.0,
+              valLoss = lastPt?.valLoss ?: 0.0,
+              valAccuracy = lastPt?.valAccuracy ?: 0.0,
+              isBest = true,
+              source = source,
+            )
+            appendLog("[Burn Native] Training complete on $actualBackend (${hist.size} epochs)")
+            val now = System.currentTimeMillis()
+            trainingModelDao.upsert(
+              model.copy(
+                inputDim = featureColumns.size,
+                outputDim = expectedOut,
+                layersJson = TrainingJsonCodec.encodeLayers(alignedLayers),
+                parameterCount = totalParams,
+                status = "TRAINED",
+                latestCheckpointId = ckpt.id,
+                updatedAtMs = now,
+                revision = model.revision + 1L,
+              )
+            )
+            val bestVal = hist.minOfOrNull { it.valLoss } ?: (lastPt?.valLoss ?: 0.0)
+            trainingJobDao.upsert(
+              trainingJobDao.getById(jobId)!!.copy(
+                status = JobStatus.COMPLETED.name,
+                currentEpoch = hyperparams.epochs,
+                totalEpochs = hyperparams.epochs,
+                currentLr = hyperparams.learningRate,
+                trainLoss = lastPt?.trainLoss ?: 0.0,
+                valLoss = lastPt?.valLoss ?: 0.0,
+                trainAccuracy = lastPt?.trainAccuracy ?: 0.0,
+                valAccuracy = lastPt?.valAccuracy ?: 0.0,
+                bestValLoss = bestVal,
+                metricsHistoryJson = TrainingJsonCodec.encodeMetricsHistory(hist),
+                logsText = logs.toString(),
+                durationMs = now - t0,
+                updatedAtMs = now,
+                endedAtMs = now,
+              )
+            )
+            ctxReport(1f, "Completed on $actualBackend")
+            eventBus.emit(
+              type = EventType.TRAINING_COMPLETED,
+              source = source,
+              summary = "Burn training completed for '${model.name}' on $actualBackend",
+              projectId = model.projectId,
+              resourceId = jobId,
+            )
+            return JSONObject().apply {
+              put("job_id", jobId)
+              put("status", "COMPLETED")
+              put("backend", actualBackend)
+              put("latest_checkpoint_id", ckpt.id)
+            }.toString()
+          }
+        }
+      }
+
       val weights: List<DenseLayerWeights>
       var startEpoch = 1
       var adamStep = 0
@@ -452,7 +560,8 @@ class TrainingService(
         appendLog("[Resume] Loaded checkpoint ${ckpt.id} (epoch=${decoded.epoch}, valLoss=${"%.4f".format(ckpt.valLoss)})")
       } else {
         weights = NativeTrainingEngine.initializeWeights(alignedLayers, hyperparams.seed)
-        appendLog("[Init] Initialized ${weights.size} layers ($totalParams params), train=${split.trainX.size}, val=${split.valX.size}, test=${split.testX.size}")
+        val fallbackNote = if (BurnNativeBridge.isNativeLoaded) "Resuming/step-loop CPU" else "XNNPACK/Kotlin CPU fallback (libburn_lab.so built in CI)"
+        appendLog("[Init] Initialized ${weights.size} layers ($totalParams params) on $fallbackNote, train=${split.trainX.size}, val=${split.valX.size}, test=${split.testX.size}")
       }
 
       val adamState = NativeTrainingEngine.AdamOptimizerState(weights).apply { step = adamStep }
@@ -590,6 +699,7 @@ class TrainingService(
       // Evaluate test split automatically at end of run
       val testEval = NativeTrainingEngine.evaluateSplit(weights, split.testX, split.testY, hyperparams.lossFunction, isClassification)
       appendLog("[Test Eval] test_loss=${"%.4f".format(testEval.first)} test_acc=${"%.3f".format(testEval.second)} rmse=${"%.4f".format(testEval.third.second)}")
+      appendLog("[Done] Training complete (${history.size} epochs)")
 
       val now = System.currentTimeMillis()
       val finalModel = model.copy(

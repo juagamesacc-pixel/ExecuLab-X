@@ -20,7 +20,7 @@ class McpResourceProvider(
     McpResourceDefinition(
       uri = "execlab://app/status",
       name = "Application Status",
-      description = "Live status of active project, Python/NumPy runtime, ExecuTorch, and MCP server.",
+      description = "Live status of active project, Python/NumPy runtime, Rust Burn/Vulkan, MCP server, and Cloudflare tunnel.",
     ) {
       val rt = stateRepository.runtimeStatus.value
       val mcp = stateRepository.mcpServerState.value
@@ -30,10 +30,15 @@ class McpResourceProvider(
         put("python_version", rt.pythonVersion)
         put("numpy_available", rt.numpyAvailable)
         put("numpy_version", rt.numpyVersion)
-        put("executorch_ready", rt.executorchReady)
+        put("burn_native_loaded", rt.burnNativeLoaded)
+        put("burn_version", rt.burnVersion)
+        put("vulkan_enabled", rt.vulkanEnabled)
+        put("vulkan_wgpu_ready", rt.vulkanWgpuReady)
         put("active_backend", rt.activeBackend)
         put("mcp_running", mcp.running)
         put("mcp_endpoint", "http://${mcp.host}:${mcp.port}/mcp")
+        put("tunnel_running", mcp.tunnelRunning)
+        put("tunnel_url", mcp.tunnelUrl ?: JSONObject.NULL)
       }.toString(2)
     },
     McpResourceDefinition(
@@ -62,7 +67,7 @@ class McpResourceProvider(
     McpResourceDefinition(
       uri = "execlab://models/registry",
       name = "Model Registry",
-      description = "All registered ExecuTorch and model artifacts with validation and load states.",
+      description = "All registered Burn weight artifacts and bundles with validation and load states.",
     ) {
       JSONArray(stateRepository.models.value.map { m ->
         JSONObject().apply {
@@ -126,7 +131,7 @@ class McpResourceProvider(
     McpResourceDefinition(
       uri = "execlab://inference/sessions",
       name = "Active Inference Sessions",
-      description = "Stateful ExecuTorch inference sessions.",
+      description = "Stateful on-device inference sessions.",
     ) {
       JSONArray().toString(2)
     },
@@ -167,6 +172,7 @@ class McpResourceProvider(
         put("mcp_port", p.mcpPort)
         put("localhost_only", p.localhostOnly)
         put("remote_access_enabled", p.remoteAccessEnabled)
+        put("auth_enabled", p.authEnabled)
         put("secret_redaction_enabled", p.secretRedactionEnabled)
       }.toString(2)
     },

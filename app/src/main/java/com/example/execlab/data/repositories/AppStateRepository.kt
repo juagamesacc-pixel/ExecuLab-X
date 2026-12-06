@@ -36,8 +36,11 @@ data class RuntimeStatusSnapshot(
   val pythonVersion: String = "Initializing...",
   val numpyAvailable: Boolean = false,
   val numpyVersion: String = "Checking...",
-  val executorchReady: Boolean = false,
-  val executorchVersion: String = "1.1.0 (AAR)",
+  val burnNativeLoaded: Boolean = false,
+  val burnVersion: String = "Burn 0.22 (wgpu + flex)",
+  val vulkanEnabled: Boolean = true,
+  val vulkanHardwareSupported: Boolean = false,
+  val vulkanWgpuReady: Boolean = false,
   val activeBackend: String = "XNNPACK CPU",
   val lastDiagnosticOutput: String = "",
 )
@@ -49,6 +52,12 @@ data class McpServerRuntimeState(
   val connectedClients: Int = 0,
   val totalRequests: Long = 0L,
   val lastError: String? = null,
+  val tunnelBinaryAvailable: Boolean = false,
+  val tunnelRunning: Boolean = false,
+  val tunnelUrl: String? = null,
+  val tunnelStatus: String = "Stopped",
+  val tunnelLastError: String? = null,
+  val tunnelLogs: List<String> = emptyList(),
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
