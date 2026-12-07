@@ -24,13 +24,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK (${{ env.ANDROID_NDK_VERSION }})
+      - name: Install Android NDK (${{ env.ANDROID_NDK_VERSION }}) using pre-installed Android SDK
         run: |
-          yes | sdkmanager --install "ndk;${{ env.ANDROID_NDK_VERSION }}" >/dev/null
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${{ env.ANDROID_NDK_VERSION }}" >> $GITHUB_ENV
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found under ${SDK_ROOT}"
+            exit 1
+          fi
+          yes 2>/dev/null | "$SDKMANAGER" --licenses >/dev/null || true
+          if [ ! -d "${SDK_ROOT}/ndk/${{ env.ANDROID_NDK_VERSION }}" ]; then
+            "$SDKMANAGER" --install "ndk;${{ env.ANDROID_NDK_VERSION }}" >/dev/null || true
+          fi
+          NDK_PATH="${SDK_ROOT}/ndk/${{ env.ANDROID_NDK_VERSION }}"
+          if [ ! -d "$NDK_PATH" ]; then
+            NDK_PATH="$(find "${SDK_ROOT}/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          echo "Selected NDK path: ${NDK_PATH}"
+          test -d "${NDK_PATH}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> $GITHUB_ENV
+          echo "NDK_HOME=${NDK_PATH}" >> $GITHUB_ENV
 
       - name: Install Rust toolchain (aarch64-linux-android) & cargo-ndk
         uses: dtolnay/rust-toolchain@stable
@@ -52,12 +67,15 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             rust/burn_lab/target
-          key: ${{ runner.os }}-burn-arm64-${{ hashFiles('rust/burn_lab/Cargo.toml', 'rust/burn_lab/Cargo.lock', 'rust/burn_lab/src/**') }}
+          key: ${{ runner.os }}-burn-arm64-${{ hashFiles('rust/burn_lab/Cargo.toml', 'rust/burn_lab/Cargo.lock', 'rust/burn_lab/build.rs', 'rust/burn_lab/onnx_models/**', 'rust/burn_lab/src/**') }}
           restore-keys: |
             ${{ runner.os }}-burn-arm64-
 
-      - name: Build libburn_lab.so (arm64-v8a / Vulkan wgpu + Flex CPU)
+      - name: Build libburn_lab.so (arm64-v8a / Burn + CubeCL + burn-onnx + burn-store + tokenizers)
         working-directory: rust/burn_lab
+        env:
+          CXXFLAGS: "-D__ANDROID_MIN_SDK_VERSION__=24"
+          CXXFLAGS_aarch64_linux_android: "-D__ANDROID_MIN_SDK_VERSION__=24"
         run: |
           cargo ndk -t arm64-v8a -p 24 -o ../../build-artifacts/jniLibs build --release
           ls -lh ../../build-artifacts/jniLibs/arm64-v8a/libburn_lab.so
@@ -140,12 +158,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Ensure Android Build Tools & Platform SDK
+      - name: Ensure Android Build Tools & Platform SDK using pre-installed Android SDK
         run: |
-          yes | sdkmanager --install "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" "platforms;android-36" >/dev/null || true
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || find "${SDK_ROOT}/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          if [ -n "$SDKMANAGER" ]; then
+            yes 2>/dev/null | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" --install "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" "platforms;android-36" >/dev/null || true
+          fi
+          echo "ANDROID_HOME=${SDK_ROOT}" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> $GITHUB_ENV
 
       - name: Download libburn_lab.so artifact
         uses: actions/download-artifact@v4

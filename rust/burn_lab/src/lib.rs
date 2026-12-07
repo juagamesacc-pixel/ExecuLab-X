@@ -9,10 +9,16 @@ use burn::optim::{AdamConfig, GradientsParams, Optimizer, SgdConfig};
 use burn::prelude::*;
 use burn::tensor::activation::{gelu, relu, sigmoid, tanh};
 use burn::tensor::TensorData;
+use burn_cubecl::cubecl as _burn_cubecl;
+use burn_store::{BurnpackStore, ModuleSnapshot, SafetensorsStore};
 use jni::objects::{JClass, JFloatArray, JIntArray, JString};
 use jni::sys::jstring;
 use jni::JNIEnv;
+use onnx_ir::OnnxGraphBuilder;
 use serde::{Deserialize, Serialize};
+use tokenizers::Tokenizer;
+
+include!(concat!(env!("OUT_DIR"), "/onnx_registry.rs"));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LayerSpec {
@@ -140,6 +146,9 @@ struct ProbeResponse {
     burn_version: String,
     vulkan_wgpu_ready: bool,
     flex_cpu_ready: bool,
+    cubecl_ready: bool,
+    onnx_ir_ready: bool,
+    compiled_onnx_models: Vec<String>,
     active_backend: String,
     detail: String,
 }
@@ -605,12 +614,15 @@ pub extern "system" fn Java_com_example_execlab_runtime_BurnNativeBridge_nativeP
         };
         ProbeResponse {
             ok: true,
-            burn_version: "0.22 (wgpu + flex)".to_string(),
+            burn_version: "0.22 (wgpu + cubecl + flex + onnx)".to_string(),
             vulkan_wgpu_ready: vk_ok,
             flex_cpu_ready: true,
+            cubecl_ready: vk_ok,
+            onnx_ir_ready: true,
+            compiled_onnx_models: COMPILED_ONNX_MODELS.iter().map(|s| s.to_string()).collect(),
             active_backend: active.to_string(),
             detail: if vk_ok {
-                "Vulkan compute via Burn WGPU initialized on arm64-v8a GPU.".to_string()
+                "CubeCL JIT Vulkan compute via Burn WGPU initialized on arm64-v8a GPU.".to_string()
             } else {
                 "Vulkan adapter unavailable; using Burn Flex pure-Rust CPU backend.".to_string()
             },
@@ -618,7 +630,7 @@ pub extern "system" fn Java_com_example_execlab_runtime_BurnNativeBridge_nativeP
     });
     let payload = match res {
         Ok(p) => serde_json::to_string(&p).unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{}\"}}", e)),
-        Err(_) => "{\"ok\":false,\"burn_version\":\"0.22\",\"vulkan_wgpu_ready\":false,\"flex_cpu_ready\":false,\"active_backend\":\"Unavailable\",\"detail\":\"Native panic during probe\"}".to_string(),
+        Err(_) => "{\"ok\":false,\"burn_version\":\"0.22\",\"vulkan_wgpu_ready\":false,\"flex_cpu_ready\":false,\"cubecl_ready\":false,\"onnx_ir_ready\":true,\"compiled_onnx_models\":[],\"active_backend\":\"Unavailable\",\"detail\":\"Native panic during probe\"}".to_string(),
     };
     to_jstring(&mut env, &payload)
 }
@@ -703,3 +715,414 @@ pub extern "system" fn Java_com_example_execlab_runtime_BurnNativeBridge_nativeR
     };
     to_jstring(&mut env, &resp_json)
 }
+
+#[derive(Debug, Clone, Serialize)]
+struct StoreExportResponse {
+    ok: bool,
+    output_path: String,
+    format: String,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TokenizeResponse {
+    ok: bool,
+    ids: Vec<u32>,
+    tokens: Vec<String>,
+    attention_mask: Vec<u32>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DecodeResponse {
+    ok: bool,
+    text: String,
+    error: Option<String>,
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_execlab_runtime_BurnNativeBridge_nativeExportModelFile(
+    mut env: JNIEnv,
+    _class: JClass,
+    weights_json: JString,
+    output_path: JString,
+    format: JString,
+    prefer_vulkan: jni::sys::jboolean,
+) -> jstring {
+    let weights_str: String = match env.get_string(&weights_json) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let msg = format!("{{\"ok\":false,\"error\":\"Invalid weights JSON: {}\"}}", e);
+            return to_jstring(&mut env, &msg);
+        }
+    };
+    let out_path: String = match env.get_string(&output_path) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let msg = format!("{{\"ok\":false,\"error\":\"Invalid output path: {}\"}}", e);
+            return to_jstring(&mut env, &msg);
+        }
+    };
+    let fmt: String = env
+        .get_string(&format)
+        .map(Into::into)
+        .unwrap_or_else(|_| "safetensors".to_string());
+    let want_vk = prefer_vulkan != 0;
+
+    let outcome = panic::catch_unwind(|| {
+        let ckpt = match serde_json::from_str::<ModelCheckpointPayload>(&weights_str) {
+            Ok(c) => c,
+            Err(e) => {
+                return StoreExportResponse {
+                    ok: false,
+                    output_path: out_path.clone(),
+                    format: fmt.clone(),
+                    error: Some(format!("Invalid weights payload: {}", e)),
+                };
+            }
+        };
+        let (device, _, _) = select_device(want_vk, false);
+        let specs: Vec<LayerSpec> = ckpt
+            .layers
+            .iter()
+            .map(|l| LayerSpec {
+                layer_type: l.layer_type.clone(),
+                in_features: l.in_features,
+                out_features: l.out_features,
+                activation: l.activation.clone(),
+                kernel_size: l.kernel_size,
+                use_norm: l.use_norm,
+                use_residual: l.use_residual,
+            })
+            .collect();
+        let mut model = DynamicBurnNet::new(&specs, &device);
+        model.load_serialized(&ckpt.layers, &device);
+
+        let is_bpk = fmt.eq_ignore_ascii_case("burnpack") || fmt.eq_ignore_ascii_case("bpk");
+        let save_res = if is_bpk {
+            let mut store = BurnpackStore::from_file(&out_path);
+            model.save_into(&mut store).map_err(|e| format!("{:?}", e))
+        } else {
+            let mut store = SafetensorsStore::from_file(&out_path);
+            model.save_into(&mut store).map_err(|e| format!("{:?}", e))
+        };
+
+        match save_res {
+            Ok(_) => StoreExportResponse {
+                ok: true,
+                output_path: out_path.clone(),
+                format: if is_bpk { "burnpack" } else { "safetensors" }.to_string(),
+                error: None,
+            },
+            Err(e) => StoreExportResponse {
+                ok: false,
+                output_path: out_path.clone(),
+                format: fmt.clone(),
+                error: Some(e),
+            },
+        }
+    });
+
+    let resp_json = match outcome {
+        Ok(r) => serde_json::to_string(&r).unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{}\"}}", e)),
+        Err(_) => "{\"ok\":false,\"output_path\":\"\",\"format\":\"error\",\"error\":\"Rust burn-store export panic\"}".to_string(),
+    };
+    to_jstring(&mut env, &resp_json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_execlab_runtime_BurnNativeBridge_nativeTokenizeText(
+    mut env: JNIEnv,
+    _class: JClass,
+    tokenizer_source: JString,
+    is_file_path: jni::sys::jboolean,
+    text: JString,
+    add_special_tokens: jni::sys::jboolean,
+) -> jstring {
+    let source_str: String = match env.get_string(&tokenizer_source) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let msg = format!("{{\"ok\":false,\"ids\":[],\"tokens\":[],\"attention_mask\":[],\"error\":\"Invalid tokenizer source: {}\"}}", e);
+            return to_jstring(&mut env, &msg);
+        }
+    };
+    let text_str: String = match env.get_string(&text) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let msg = format!("{{\"ok\":false,\"ids\":[],\"tokens\":[],\"attention_mask\":[],\"error\":\"Invalid input text: {}\"}}", e);
+            return to_jstring(&mut env, &msg);
+        }
+    };
+    let from_file = is_file_path != 0;
+    let add_special = add_special_tokens != 0;
+
+    let outcome = panic::catch_unwind(|| {
+        let tok_res = if from_file {
+            Tokenizer::from_file(&source_str)
+        } else {
+            Tokenizer::from_bytes(source_str.as_bytes())
+        };
+        let tokenizer = match tok_res {
+            Ok(t) => t,
+            Err(e) => {
+                return TokenizeResponse {
+                    ok: false,
+                    ids: vec![],
+                    tokens: vec![],
+                    attention_mask: vec![],
+                    error: Some(format!("Failed loading tokenizer: {}", e)),
+                };
+            }
+        };
+        match tokenizer.encode(text_str, add_special) {
+            Ok(enc) => TokenizeResponse {
+                ok: true,
+                ids: enc.get_ids().to_vec(),
+                tokens: enc.get_tokens().to_vec(),
+                attention_mask: enc.get_attention_mask().to_vec(),
+                error: None,
+            },
+            Err(e) => TokenizeResponse {
+                ok: false,
+                ids: vec![],
+                tokens: vec![],
+                attention_mask: vec![],
+                error: Some(format!("Tokenize failed: {}", e)),
+            },
+        }
+    });
+
+    let resp_json = match outcome {
+        Ok(r) => serde_json::to_string(&r).unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{}\"}}", e)),
+        Err(_) => "{\"ok\":false,\"ids\":[],\"tokens\":[],\"attention_mask\":[],\"error\":\"Rust tokenizer panic\"}".to_string(),
+    };
+    to_jstring(&mut env, &resp_json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_execlab_runtime_BurnNativeBridge_nativeDecodeTokens(
+    mut env: JNIEnv,
+    _class: JClass,
+    tokenizer_source: JString,
+    is_file_path: jni::sys::jboolean,
+    token_ids: JIntArray,
+    skip_special_tokens: jni::sys::jboolean,
+) -> jstring {
+    let source_str: String = match env.get_string(&tokenizer_source) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let msg = format!("{{\"ok\":false,\"text\":\"\",\"error\":\"Invalid tokenizer source: {}\"}}", e);
+            return to_jstring(&mut env, &msg);
+        }
+    };
+    let len = env.get_array_length(&token_ids).unwrap_or(0).max(0) as usize;
+    let mut ids_i32 = vec![0i32; len];
+    if len > 0 {
+        let _ = env.get_int_array_region(&token_ids, 0, &mut ids_i32);
+    }
+    let ids_u32: Vec<u32> = ids_i32.into_iter().map(|v| v.max(0) as u32).collect();
+    let from_file = is_file_path != 0;
+    let skip_special = skip_special_tokens != 0;
+
+    let outcome = panic::catch_unwind(|| {
+        let tok_res = if from_file {
+            Tokenizer::from_file(&source_str)
+        } else {
+            Tokenizer::from_bytes(source_str.as_bytes())
+        };
+        let tokenizer = match tok_res {
+            Ok(t) => t,
+            Err(e) => {
+                return DecodeResponse {
+                    ok: false,
+                    text: String::new(),
+                    error: Some(format!("Failed loading tokenizer: {}", e)),
+                };
+            }
+        };
+        match tokenizer.decode(&ids_u32, skip_special) {
+            Ok(decoded) => DecodeResponse {
+                ok: true,
+                text: decoded,
+                error: None,
+            },
+            Err(e) => DecodeResponse {
+                ok: false,
+                text: String::new(),
+                error: Some(format!("Decode failed: {}", e)),
+            },
+        }
+    });
+
+    let resp_json = match outcome {
+        Ok(r) => serde_json::to_string(&r).unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{}\"}}", e)),
+        Err(_) => "{\"ok\":false,\"text\":\"\",\"error\":\"Rust decode panic\"}".to_string(),
+    };
+    to_jstring(&mut env, &resp_json)
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OnnxTensorSpecDto {
+    name: String,
+    tensor_type: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OnnxNodeSpecDto {
+    name: String,
+    op_type: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct OnnxInspectResponse {
+    ok: bool,
+    path: String,
+    inputs: Vec<OnnxTensorSpecDto>,
+    outputs: Vec<OnnxTensorSpecDto>,
+    node_count: usize,
+    nodes_preview: Vec<OnnxNodeSpecDto>,
+    compiled_onnx_models: Vec<String>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CubeClComputeResponse {
+    ok: bool,
+    backend: String,
+    used_vulkan: bool,
+    cubecl_jit_active: bool,
+    matrix_dim: usize,
+    latency_ms: f64,
+    checksum: f32,
+    error: Option<String>,
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_execlab_runtime_BurnNativeBridge_nativeInspectOnnxModel(
+    mut env: JNIEnv,
+    _class: JClass,
+    onnx_path: JString,
+) -> jstring {
+    let path_str: String = match env.get_string(&onnx_path) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let msg = format!("{{\"ok\":false,\"error\":\"Invalid ONNX path: {}\"}}", e);
+            return to_jstring(&mut env, &msg);
+        }
+    };
+    let compiled: Vec<String> = COMPILED_ONNX_MODELS.iter().map(|s| s.to_string()).collect();
+
+    let outcome = panic::catch_unwind(|| match OnnxGraphBuilder::new().parse_file(&path_str) {
+        Ok(graph) => {
+            let inputs = graph
+                .inputs
+                .iter()
+                .map(|i| OnnxTensorSpecDto {
+                    name: i.name.clone(),
+                    tensor_type: format!("{:?}", i.ty),
+                })
+                .collect();
+            let outputs = graph
+                .outputs
+                .iter()
+                .map(|o| OnnxTensorSpecDto {
+                    name: o.name.clone(),
+                    tensor_type: format!("{:?}", o.ty),
+                })
+                .collect();
+            let node_count = graph.nodes.len();
+            let nodes_preview = graph
+                .nodes
+                .iter()
+                .take(64)
+                .map(|n| {
+                    let dbg = format!("{:?}", n);
+                    let op = dbg.split('(').next().unwrap_or("Node").trim().to_string();
+                    OnnxNodeSpecDto {
+                        name: n.name().to_string(),
+                        op_type: op,
+                    }
+                })
+                .collect();
+            OnnxInspectResponse {
+                ok: true,
+                path: path_str.clone(),
+                inputs,
+                outputs,
+                node_count,
+                nodes_preview,
+                compiled_onnx_models: compiled.clone(),
+                error: None,
+            }
+        }
+        Err(e) => OnnxInspectResponse {
+            ok: false,
+            path: path_str.clone(),
+            inputs: vec![],
+            outputs: vec![],
+            node_count: 0,
+            nodes_preview: vec![],
+            compiled_onnx_models: compiled.clone(),
+            error: Some(format!("Failed parsing ONNX graph: {:?}", e)),
+        },
+    });
+
+    let resp_json = match outcome {
+        Ok(r) => serde_json::to_string(&r).unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{}\"}}", e)),
+        Err(_) => "{\"ok\":false,\"error\":\"Rust onnx-ir inspection panic\"}".to_string(),
+    };
+    to_jstring(&mut env, &resp_json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_example_execlab_runtime_BurnNativeBridge_nativeRunCubeClCompute(
+    mut env: JNIEnv,
+    _class: JClass,
+    prefer_vulkan: jni::sys::jboolean,
+    matrix_dim: jni::sys::jint,
+) -> jstring {
+    let want_vk = prefer_vulkan != 0;
+    let dim = matrix_dim.clamp(8, 512) as usize;
+    let _cubecl_linked = std::any::type_name::<_burn_cubecl::ExecutionError>();
+
+    let outcome = panic::catch_unwind(|| {
+        let (device, backend_name, used_vulkan) = select_device(want_vk, false);
+        let t0 = Instant::now();
+        let n_elems = dim * dim;
+        let a_data: Vec<f32> = (0..n_elems).map(|i| ((i % 17) as f32) * 0.01).collect();
+        let b_data: Vec<f32> = (0..n_elems).map(|i| ((i % 13) as f32) * 0.01).collect();
+        let a: Tensor<2> = Tensor::from_data(TensorData::new(a_data, [dim, dim]), &device);
+        let b: Tensor<2> = Tensor::from_data(TensorData::new(b_data, [dim, dim]), &device);
+        let fused = gelu(a.matmul(b) + 0.1f32);
+        let sum_val = fused
+            .sum()
+            .into_data()
+            .to_vec::<f32>()
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0.0);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        CubeClComputeResponse {
+            ok: true,
+            backend: if used_vulkan {
+                format!("CubeCL WGPU Vulkan ({})", backend_name)
+            } else {
+                backend_name
+            },
+            used_vulkan,
+            cubecl_jit_active: used_vulkan,
+            matrix_dim: dim,
+            latency_ms: elapsed_ms,
+            checksum: sum_val,
+            error: None,
+        }
+    });
+
+    let resp_json = match outcome {
+        Ok(r) => serde_json::to_string(&r).unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{}\"}}", e)),
+        Err(_) => "{\"ok\":false,\"used_vulkan\":false,\"cubecl_jit_active\":false,\"error\":\"CubeCL compute panic\"}".to_string(),
+    };
+    to_jstring(&mut env, &resp_json)
+}
+
+
