@@ -9,7 +9,6 @@ use burn::optim::{AdamConfig, GradientsParams, Optimizer, SgdConfig};
 use burn::prelude::*;
 use burn::tensor::activation::{gelu, relu, sigmoid, tanh};
 use burn::tensor::TensorData;
-use burn_cubecl::cubecl as _burn_cubecl;
 use burn_store::{BurnpackStore, ModuleSnapshot, SafetensorsStore};
 use jni::objects::{JClass, JFloatArray, JIntArray, JString};
 use jni::sys::jstring;
@@ -1083,7 +1082,6 @@ pub extern "system" fn Java_com_example_execlab_runtime_BurnNativeBridge_nativeR
 ) -> jstring {
     let want_vk = prefer_vulkan != 0;
     let dim = matrix_dim.clamp(8, 512) as usize;
-    let _cubecl_linked = std::any::type_name::<_burn_cubecl::ExecutionError>();
 
     let outcome = panic::catch_unwind(|| {
         let (device, backend_name, used_vulkan) = select_device(want_vk, false);

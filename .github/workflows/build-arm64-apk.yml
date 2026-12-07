@@ -74,10 +74,17 @@ jobs:
       - name: Build libburn_lab.so (arm64-v8a / Burn + CubeCL + burn-onnx + burn-store + tokenizers)
         working-directory: rust/burn_lab
         env:
+          RUST_BACKTRACE: "1"
           CXXFLAGS: "-D__ANDROID_MIN_SDK_VERSION__=24"
           CXXFLAGS_aarch64_linux_android: "-D__ANDROID_MIN_SDK_VERSION__=24"
         run: |
-          cargo ndk -t arm64-v8a -p 24 -o ../../build-artifacts/jniLibs build --release
+          mkdir -p ../../build-artifacts/jniLibs/arm64-v8a
+          mkdir -p onnx_models
+          cargo ndk -t arm64-v8a -p 24 -o ../../build-artifacts/jniLibs build --release --verbose
+          if [ ! -f ../../build-artifacts/jniLibs/arm64-v8a/libburn_lab.so ] && [ -f target/aarch64-linux-android/release/libburn_lab.so ]; then
+            cp -v target/aarch64-linux-android/release/libburn_lab.so ../../build-artifacts/jniLibs/arm64-v8a/
+          fi
+          test -s ../../build-artifacts/jniLibs/arm64-v8a/libburn_lab.so
           ls -lh ../../build-artifacts/jniLibs/arm64-v8a/libburn_lab.so
 
       - name: Upload libburn_lab.so downloadable artifact
